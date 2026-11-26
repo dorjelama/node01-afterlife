@@ -397,6 +397,26 @@ def data_answer(text, tank, days, now_ms):
 
 # -- models --------------------------------------------------------------------------------------------------------
 
+# server/node-temp.sh, run by root's cron, stops Ollama at 95 C and leaves this mark; it starts it again under 70 C.
+COOLING_MARK = "/run/node-temp-stopped-ollama"
+CPU_TEMP = "/sys/class/thermal/thermal_zone0/temp"
+
+
+def cpu_celsius():
+    try:
+        return int(open(CPU_TEMP).read().strip()) // 1000
+    except (OSError, ValueError):
+        return None
+
+
+def failure_words(error, cooling, celsius):
+    """What to tell the owner when the model stops answering: the cooling stop by name, anything else as it is."""
+    if cooling:
+        hot = f" (the CPU reached {celsius} °C)" if celsius else ""
+        return ("\n\n*The server got too hot and paused its AI to cool down" + hot + ". It starts again by itself "
+                "once the CPU is under 70 °C, usually in a few minutes; then ask again.*")
+    return f"\n\n(The model on the server did not answer: {error})"
+
 
 def ollama_stream(model, messages, keep_alive, num_predict=400, images=None):
     """Yields the reply's text as it is written."""
@@ -612,7 +632,9 @@ def answer(chat_id, text, tier, want_search, send, again=False):
                     stopped = True
                     break
         except Exception as e:
-            send("token", f"\n\n(The model on the server did not answer: {e})")
+            # Give node-temp.sh a moment to leave its mark: it stops Ollama first.
+            time.sleep(2)
+            send("token", failure_words(e, os.path.exists(COOLING_MARK), cpu_celsius()))
         reply = "".join(parts).strip() + (" …(stopped)" if stopped else "")
     stamp = datetime.now().isoformat(timespec="minutes")
     chat["messages"] += [{"role": "user", "content": text, "at": stamp},

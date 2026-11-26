@@ -149,6 +149,14 @@ class Improvements(unittest.TestCase):
                          {"url": "http://192.168.1.76:8090/x", "content": "c"})
 
 
+class Cooling(unittest.TestCase):
+    def test_the_cooling_stop_is_named(self):
+        words = chat.failure_words(OSError("closed"), cooling=True, celsius=96)
+        self.assertIn("paused its AI to cool down (the CPU reached 96 °C)", words)
+        self.assertIn("under 70 °C", words)
+        self.assertIn("did not answer: closed", chat.failure_words(OSError("closed"), cooling=False, celsius=60))
+
+
 class Status(unittest.TestCase):
     def test_the_next_job(self):
         st = chat.tank_status(TANK, NOW)
