@@ -56,7 +56,8 @@ MAX_TEXT = 2000
 CHAT_ID = re.compile(r"[0-9a-f]{12}")
 LOCK = threading.Lock()
 
-TIER_NAMES = {0: "From your data", 1: "Quick", 2: "Deep", 3: "Looked at the tank"}
+TIER_NAMES = {0: "From your data", 1: "Quick", 2: "Deep", 3: "Looked at the tank", 4: "Your choice"}
+THINK_TOKENS = 2400
 
 # -- knowledge ---------------------------------------------------------------------------------------------------
 
@@ -418,27 +419,60 @@ def failure_words(error, cooling, celsius):
     return f"\n\n(The model on the server did not answer: {error})"
 
 
-def ollama_stream(model, messages, keep_alive, num_predict=400, images=None):
-    """Yields the reply's text as it is written."""
+_models = {"at": 0, "list": []}
+
+
+def list_models():
+    """The installed models that chat, with their size and what Ollama says they can do; cached five minutes."""
+    if time.time() - _models["at"] < 300 and _models["list"]:
+        return _models["list"]
+    base = OLLAMA.rsplit("/api/", 1)[0]
+    out = []
+    try:
+        with urllib.request.urlopen(base + "/api/tags", timeout=10) as r:
+            tags = json.load(r).get("models", [])
+        for m in tags:
+            body = json.dumps({"model": m["name"]}).encode()
+            with urllib.request.urlopen(urllib.request.Request(base + "/api/show", body, {"Content-Type": "application/json"}),
+                                        timeout=10) as r:
+                caps = json.load(r).get("capabilities") or []
+            if "completion" not in caps:
+                continue
+            out.append({"name": m["name"], "size": round(m.get("size", 0) / 1e9, 1),
+                        "params": m.get("details", {}).get("parameter_size", ""),
+                        "thinks": "thinking" in caps, "sees": "vision" in caps})
+    except Exception:
+        return _models["list"]
+    out.sort(key=lambda m: (m["size"], m["name"]))
+    _models.update(at=time.time(), list=out)
+    return out
+
+
+def ollama_stream(model, messages, keep_alive, num_predict=400, images=None, think=False):
+    """Yields ("thinking" | "content", text) as the reply is written; thinking only from a model that thinks."""
     if images:
         messages = messages[:-1] + [dict(messages[-1], images=images)]
-    body = json.dumps({"model": model, "messages": messages, "stream": True, "keep_alive": keep_alive,
-                       "options": {"temperature": 0.3, "num_predict": num_predict, "num_ctx": 4096}}).encode()
-    req = urllib.request.Request(OLLAMA, body, {"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=900) as r:
+    body = {"model": model, "messages": messages, "stream": True, "keep_alive": keep_alive,
+            "options": {"temperature": 0.3, "num_predict": num_predict, "num_ctx": 6144 if think else 4096}}
+    if think:
+        body["think"] = True
+    req = urllib.request.Request(OLLAMA, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=1800) as r:
         for line in r:
             if not line.strip():
                 continue
             part = json.loads(line)
-            piece = part.get("message", {}).get("content", "")
-            if piece:
-                yield piece
+            msg = part.get("message", {})
+            if msg.get("thinking"):
+                yield "thinking", msg["thinking"]
+            if msg.get("content"):
+                yield "content", msg["content"]
             if part.get("done"):
                 return
 
 
 def ollama_once(model, messages, keep_alive, num_predict=200):
-    return "".join(ollama_stream(model, messages, keep_alive, num_predict))
+    return "".join(text for kind, text in ollama_stream(model, messages, keep_alive, num_predict) if kind == "content")
 
 
 FACTS_PROMPT = """From the owner's message below, list only lasting facts about the owner worth remembering for
@@ -562,7 +596,7 @@ def retry_base(messages, text, again):
     return messages
 
 
-def answer(chat_id, text, tier, want_search, send, again=False):
+def answer(chat_id, text, tier, want_search, send, again=False, chosen=None):
     """
     One exchange: route, search if wanted, answer in a stream of events, remember, save. [send] takes
     (event, data). [tier] and [want_search] come from the page's buttons, else from [route]. [again] retries the
@@ -576,7 +610,12 @@ def answer(chat_id, text, tier, want_search, send, again=False):
     auto_tier, aqua, auto_search = route(text, bool(last and last.get("aqua")))
     tier = auto_tier if tier is None else tier
     searching = auto_search if want_search is None else want_search
-    if tier in (0, 3):
+    # A model picked by name answers whatever the tier would have been; it looks only if it can see.
+    look = tier == 3
+    if chosen:
+        look = look and chosen["sees"]
+        tier = 4
+    if tier in (0, 3) or look:
         aqua, searching = True, False
     send("chat", {"id": chat["id"], "title": chat["title"]})
     reply = None
@@ -584,6 +623,7 @@ def answer(chat_id, text, tier, want_search, send, again=False):
         reply = data_answer(text, fetch_tank(), read_days(), now_ms)
         if reply is None:
             tier = 1
+    thought = []
     results = []
     if searching:
         send("status", "Searching the web…")
@@ -594,8 +634,8 @@ def answer(chat_id, text, tier, want_search, send, again=False):
             results = read_pages(results)
         else:
             send("status", "The web search found nothing, or is not running; answering without it.")
-    send("tier", {"tier": tier, "name": TIER_NAMES[tier], "model": {0: None, 1: QUICK, 2: DEEP, 3: VISION}[tier],
-                  "aqua": aqua, "search": bool(results)})
+    model = chosen["name"] if chosen else {0: None, 1: QUICK, 2: DEEP, 3: VISION}[tier]
+    send("tier", {"tier": tier, "name": TIER_NAMES[tier], "model": model, "aqua": aqua, "search": bool(results)})
     if reply is not None:
         send("token", reply)
     else:
@@ -610,12 +650,15 @@ def answer(chat_id, text, tier, want_search, send, again=False):
         # The results go in the message itself, beside the question: a small model heeds that more than the system.
         messages = [{"role": "system", "content": system}] + history + [{"role": "user", "content": found or text}]
         images = None
-        model, keep = {1: (QUICK, -1), 2: (DEEP, "5m"), 3: (VISION, "5m")}[tier]
-        if tier == 3:
+        keep = -1 if model == QUICK else "5m"
+        thinks = bool(chosen and chosen["thinks"])
+        if look:
             jpeg = fetch_photo()
             if jpeg is None:
                 send("token", "I couldn't get a picture from the phone just now, so I can't look. ")
-                model, keep, tier = QUICK, -1, 1
+                if not chosen:
+                    model, keep, tier = QUICK, -1, 1
+                look = False
             else:
                 import base64
                 images = [base64.b64encode(jpeg).decode()]
@@ -623,12 +666,14 @@ def answer(chat_id, text, tier, want_search, send, again=False):
                                 "the phone's rear camera. Say only what you can see in it; small fish and details are easy "
                                 "to get wrong, so say when you are unsure.)"}
         parts = []
+        thought = []
         stopped = False
+        budget = THINK_TOKENS if thinks else 500 if tier in (2, 4) else 300
         try:
-            for piece in ollama_stream(model, messages, keep, 500 if tier == 2 else 300, images):
-                parts.append(piece)
+            for kind, piece in ollama_stream(model, messages, keep, budget, images, think=thinks):
+                (thought if kind == "thinking" else parts).append(piece)
                 # Leaving the loop closes the connection to Ollama, which stops it writing.
-                if not send("token", piece):
+                if not send("thinking" if kind == "thinking" else "token", piece):
                     stopped = True
                     break
         except Exception as e:
@@ -638,7 +683,8 @@ def answer(chat_id, text, tier, want_search, send, again=False):
         reply = "".join(parts).strip() + (" …(stopped)" if stopped else "")
     stamp = datetime.now().isoformat(timespec="minutes")
     chat["messages"] += [{"role": "user", "content": text, "at": stamp},
-                         {"role": "assistant", "content": reply, "at": stamp, "tier": tier, "aqua": aqua,
+                         {"role": "assistant", "content": reply, "at": stamp, "tier": tier, "aqua": aqua, "model": model,
+                          "thinking": "".join(thought)[:20000],
                           "sources": [{"title": r["title"], "url": r["url"], "host": r["host"]} for r in results]}]
     chat["at"] = stamp
     with LOCK:
@@ -717,6 +763,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, json.dumps(chat).encode()) if chat else self.reply(404, b"{}")
         if rest == "api/memory":
             return self.reply(200, json.dumps(load_memory()).encode())
+        if rest == "api/models":
+            return self.reply(200, json.dumps(list_models()).encode())
         if rest == "api/tank":
             return self.reply(200, json.dumps(tank_status(fetch_tank(), int(time.time() * 1000))).encode())
         if rest == "api/sheet":
@@ -740,6 +788,8 @@ class Handler(BaseHTTPRequestHandler):
             want_search = data.get("search")
             want_search = want_search if isinstance(want_search, bool) else None
             again = data.get("again") is True
+            # Only a model that is installed and chats: the name goes to Ollama as it is.
+            chosen = next((m for m in list_models() if m["name"] == data.get("model")), None)
             chat_id = str(data.get("chat") or "")
             chat_id = chat_id if CHAT_ID.fullmatch(chat_id) else None
             # A stream of server-sent events, one exchange long.
@@ -763,7 +813,7 @@ class Handler(BaseHTTPRequestHandler):
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     gone[0] = True
                     return False
-            answer(chat_id, text, tier, want_search, send, again)
+            answer(chat_id, text, tier, want_search, send, again, chosen)
             return
         if rest == "api/memory/add":
             text = str(data.get("text", "")).strip()[:200]

@@ -427,6 +427,13 @@ does not cover something, and never invents a measurement.
 
 **Think harder** under an answer asks again one tier up.
 
+**Or pick a model.** The picker at the top also lists every model installed on the server, read
+live from Ollama, with **Thinks** on those that reason before answering (`qwen3`) and **Sees** on
+those that can look at a picture (`gemma3`). A model picked by name answers every message. One
+that thinks streams its working into a folded **Thinking… / Thought for 1m 20s** panel above the
+answer, kept with the chat; it is slow on this laptop, minutes for a hard question, so it is a
+choice, not a tier. One that sees gets the tank's newest picture when you ask it to look.
+
 **Web search** through [SearXNG](https://github.com/searxng/searxng), a search engine that runs on
 the laptop and asks Google, Bing, DuckDuckGo and others for it, with no account or key. Questions
 about current things (news, latest, weather, prices, who won, a year) search by themselves; news

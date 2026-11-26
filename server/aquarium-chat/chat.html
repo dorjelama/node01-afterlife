@@ -91,6 +91,18 @@
   .menu .opt small { display: block; color: var(--dim); font-size: 12px; line-height: 1.4; }
   .menu .opt .check { margin-left: auto; color: var(--accent); visibility: hidden; }
   .menu .opt[aria-checked="true"] .check { visibility: visible; }
+  .menu h4 { margin: 8px 10px 4px; font-size: 12px; font-weight: 600; color: var(--faint); }
+  .menu hr { border: 0; border-top: 1px solid var(--line); margin: 6px 4px; }
+  .menu .tag { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 999px; background: var(--bubble);
+               color: var(--dim); font-size: 11px; }
+  #tier-menu { max-height: 70dvh; overflow-y: auto; min-width: 290px; }
+  details.thoughts { margin: 0 0 10px; color: var(--dim); font-size: 14px; }
+  details.thoughts summary { cursor: pointer; list-style: none; display: inline-flex; align-items: center; gap: 6px; }
+  details.thoughts summary::-webkit-details-marker { display: none; }
+  details.thoughts summary .icon { transition: transform .15s ease-out; }
+  details.thoughts[open] summary .icon { transform: rotate(180deg); }
+  details.thoughts .thought-text { margin-top: 8px; padding-left: 14px; border-left: 2px solid var(--line);
+                                   white-space: pre-wrap; max-height: 320px; overflow-y: auto; font-size: 13.5px; }
 
   /* -- main ----------------------------------------------------------------------------------------------------------- */
   main { flex: 1; min-width: 0; display: flex; flex-direction: column; position: relative; }
@@ -384,29 +396,42 @@ const TIERS = [
   { key: 'deep', name: 'Deep', model: 'llama3.1:8b', note: 'Thinks harder, a minute or two', tier: 2 },
   { key: 'look', name: 'Look', model: 'gemma3:4b', note: 'Looks at the tank\'s newest picture', tier: 3 },
 ];
-const NAMES = { 0: 'From your data', 1: 'Quick', 2: 'Deep', 3: 'Looked at the tank' };
-const TIER_UP = { 0: 1, 1: 2, 3: 2 };
+const NAMES = { 0: 'From your data', 1: 'Quick', 2: 'Deep', 3: 'Looked at the tank', 4: 'Your choice' };
+const TIER_UP = { 0: 1, 1: 2, 3: 2, 4: 2 };
 let pick = TIERS.find((t) => t.key === store.get('tier', 'auto')) || TIERS[0];
+// A model picked by name answers everything, instead of a tier; null for a tier.
+let chosenModel = store.get('model', '') || null;
+let models = [];
 function showPick() {
-  $('tier-btn').firstChild.textContent = pick.name + ' ';
-  $('tier-model').textContent = pick.model;
-  $('tool-look').setAttribute('aria-pressed', String(pick.key === 'look'));
+  $('tier-btn').firstChild.textContent = (chosenModel || pick.name) + ' ';
+  $('tier-model').textContent = chosenModel ? '' : pick.model;
+  $('tool-look').setAttribute('aria-pressed', String(!chosenModel && pick.key === 'look'));
 }
-function buildTierMenu() {
+function option(name, note, checked, tags, onPick) {
+  const b = el('button', 'opt');
+  b.type = 'button';
+  b.setAttribute('role', 'menuitemradio');
+  b.setAttribute('aria-checked', String(checked));
+  const txt = el('span');
+  const title = el('span', null, name);
+  for (const t of tags) title.append(el('span', 'tag', t));
+  txt.append(title, el('small', null, note));
+  const check = icon('check', true);
+  check.classList.add('check');
+  b.append(txt, check);
+  b.onclick = () => { onPick(); showPick(); closeMenus(); };
+  return b;
+}
+async function buildTierMenu() {
   const menu = $('tier-menu');
-  menu.replaceChildren(...TIERS.map((t) => {
-    const b = el('button', 'opt');
-    b.type = 'button';
-    b.setAttribute('role', 'menuitemradio');
-    b.setAttribute('aria-checked', String(t.key === pick.key));
-    const txt = el('span');
-    txt.append(el('span', null, t.name + (t.model ? ' · ' + t.model : '')), el('small', null, t.note));
-    const check = icon('check', true);
-    check.classList.add('check');
-    b.append(txt, check);
-    b.onclick = () => { pick = t; store.set('tier', t.key); showPick(); closeMenus(); };
-    return b;
-  }));
+  const tiers = TIERS.map((t) => option(t.name + (t.model ? ' · ' + t.model : ''), t.note, !chosenModel && t.key === pick.key, [],
+    () => { pick = t; chosenModel = null; store.set('tier', t.key); store.set('model', ''); }));
+  menu.replaceChildren(el('h4', null, 'Pick for me'), ...tiers, el('hr'), el('h4', null, 'Models on your server'));
+  try { models = await api('api/models'); } catch (e) { models = []; }
+  menu.append(...(models.length ? models.map((m) => option(m.name,
+    (m.params || m.size + ' GB') + (m.thinks ? ' · thinks before it answers: slow, careful' : m.sees ? ' · can look at the tank' : ''),
+    m.name === chosenModel, [m.thinks ? 'Thinks' : '', m.sees ? 'Sees' : ''].filter(Boolean),
+    () => { chosenModel = m.name; store.set('model', m.name); })) : [el('h4', null, 'The server is not answering')]));
 }
 function openMenu(menu, anchor) {
   closeMenus();
@@ -425,7 +450,7 @@ function closeMenus() {
     m.hidden = true;
   }
 }
-$('tier-btn').onclick = (e) => { e.stopPropagation(); buildTierMenu(); openMenu($('tier-menu'), $('tier-btn')); };
+$('tier-btn').onclick = async (e) => { e.stopPropagation(); await buildTierMenu(); openMenu($('tier-menu'), $('tier-btn')); };
 document.addEventListener('click', (e) => { if (!e.target.closest('.menu')) closeMenus(); });
 
 // -- markdown: escaped first, then a little structure ------------------------------------------------------------------------
@@ -513,6 +538,21 @@ function botTurn() {
   log.append(t);
   return { t, meta, sources, body, actions };
 }
+function duration(ms) {
+  const s = Math.round(ms / 1000);
+  return s < 60 ? s + 's' : Math.floor(s / 60) + 'm ' + (s % 60) + 's';
+}
+// "Thinking…", then "Thought for 1m 20s": the model's working, folded away under its answer's heading.
+function thoughtPanel(open, text) {
+  const d = el('details', 'thoughts');
+  d.open = open;
+  const sum = el('summary');
+  const label = el('span', null, open ? 'Thinking…' : 'Thought');
+  sum.append(icon('spark', true), label, icon('chevron', true));
+  const body = el('div', 'thought-text', text || '');
+  d.append(sum, body);
+  return { d, label, text: body };
+}
 function fillMeta(b, tier, model, aqua, srcCount) {
   b.meta.replaceChildren(el('span', null, NAMES[tier] + (model ? ' · ' + model : '')));
   if (aqua) { const c = el('span', 'chip tank'); c.append(icon('fish', true), 'Your tank'); b.meta.append(c); }
@@ -551,7 +591,7 @@ async function ask(q, opts = {}) {
   let b;
   if (opts.replace) {
     b = opts.replace;
-    for (const n of [...b.t.querySelectorAll('.memory-note')]) n.remove();
+    for (const n of [...b.t.querySelectorAll('.memory-note, details.thoughts')]) n.remove();
     b.meta.replaceChildren(); b.sources.replaceChildren(); b.body.replaceChildren(); b.actions.replaceChildren();
   } else {
     userTurn(q);
@@ -570,12 +610,16 @@ async function ask(q, opts = {}) {
   busy = ctrl;
   setSending(true);
   let reply = '';
+  let thoughtText = '';
+  let thoughts = null;
+  let thoughtStart = 0;
   let tier = null;
   let aqua = false;
   let sources = [];
   let model = '';
   const tool = { search: $('tool-search').getAttribute('aria-pressed') === 'true' };
-  const body = { chat: chatId, text: q, tier: opts.tier ?? pick.tier, search: opts.search ?? (tool.search || undefined), again: !!opts.replace };
+  const body = { chat: chatId, text: q, tier: opts.tier ?? (chosenModel ? undefined : pick.tier),
+    search: opts.search ?? (tool.search || undefined), again: !!opts.replace, model: opts.tier ? undefined : chosenModel || undefined };
   $('tool-search').setAttribute('aria-pressed', 'false');
   try {
     const res = await fetch('api/ask', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: ctrl.signal });
@@ -605,7 +649,23 @@ async function ask(q, opts = {}) {
           fillMeta(b, tier, model, aqua, sources.length);
           if (tier === 2 && !note) note = 'Thinking deeper';
           if (tier === 3) note = 'Looking at the tank';
+        } else if (event === 'thinking') {
+          if (!thoughts) {
+            thoughts = thoughtPanel(true);
+            b.body.before(thoughts.d);
+            thoughtStart = Date.now();
+            if (thinking.isConnected) { clearInterval(tick); thinking.remove(); }
+          }
+          thoughtText += data;
+          thoughts.text.textContent = thoughtText;
+          thoughts.text.scrollTop = thoughts.text.scrollHeight;
+          thoughts.label.textContent = 'Thinking… ' + Math.round((Date.now() - thoughtStart) / 1000) + 's';
+          keepDown();
         } else if (event === 'token') {
+          if (thoughts && thoughts.d.open) {
+            thoughts.d.open = false;
+            thoughts.label.textContent = 'Thought for ' + duration(Date.now() - thoughtStart);
+          }
           if (thinking.isConnected) { clearInterval(tick); thinking.remove(); }
           reply += data;
           render(reply, b.body, sources);
@@ -630,6 +690,10 @@ async function ask(q, opts = {}) {
   clearInterval(tick);
   if (thinking.isConnected) thinking.remove();
   b.body.classList.remove('caret');
+  if (thoughts && thoughts.label.textContent.startsWith('Thinking')) {
+    thoughts.d.open = false;
+    thoughts.label.textContent = 'Thought for ' + duration(Date.now() - thoughtStart);
+  }
   if (tier != null) {
     fillMeta(b, tier, model, aqua, sources.length);
     fillActions(b, q, reply, tier, sources.length > 0);
@@ -778,8 +842,9 @@ async function openChat(id) {
   for (const m of chat.messages) {
     if (m.role === 'user') { userTurn(m.content); q = m.content; continue; }
     const b = botTurn();
-    fillMeta(b, m.tier, '', m.aqua, (m.sources || []).length);
+    fillMeta(b, m.tier, m.model || '', m.aqua, (m.sources || []).length);
     fillSources(b, m.sources);
+    if (m.thinking) b.body.before(thoughtPanel(false, m.thinking).d);
     render(m.content, b.body, m.sources);
     fillActions(b, q, m.content, m.tier, (m.sources || []).length > 0);
   }
