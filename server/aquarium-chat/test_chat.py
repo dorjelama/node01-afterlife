@@ -65,8 +65,8 @@ class Search(unittest.TestCase):
         self.assertEqual("", chat.results_block("q", []))
         block = chat.results_block("neon tetra temperature", chat.pick_results(
             [{"title": "Neon tetra care", "url": "https://example.org/neon", "content": "22-26 C."}]))
-        self.assertIn('WEB SEARCH RESULTS for "neon tetra temperature"', block)
-        self.assertIn("[1] Neon tetra care: 22-26 C. (example.org)", block)
+        self.assertIn("My question: neon tetra temperature", block)
+        self.assertIn("[1] Neon tetra care (example.org)\n22-26 C.", block)
 
 
 class DataAnswers(unittest.TestCase):
@@ -105,6 +105,48 @@ class Knowledge(unittest.TestCase):
         self.assertEqual(["2026-11-26: lit 5.0 h, activity 4.60, up to 3 moving at once, plants 19% of picture, "
                           "green 0.387, clarity 82.1, fed 1x"], chat.days_lines(rows))
         self.assertIn("lit 5.0 h so far today,", chat.days_lines(rows, today="2026-11-26")[0])
+
+
+class Improvements(unittest.TestCase):
+    def test_problems_go_deep(self):
+        self.assertEqual(2, chat.route("we have snail issue in this tanl")[0])
+        self.assertEqual(2, chat.route("my filter is not working")[0])
+        self.assertTrue(chat.route("we have snail issue in this tanl")[1])
+
+    def test_a_retry_does_not_see_the_answer_it_replaces(self):
+        msgs = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"},
+                {"role": "user", "content": "snails?"}, {"role": "assistant", "content": "old answer"}]
+        self.assertEqual(msgs[:2], chat.retry_base(msgs, "snails?", again=True))
+        self.assertEqual(msgs, chat.retry_base(msgs, "snails?", again=False), "a new question keeps it all")
+        self.assertEqual(msgs, chat.retry_base(msgs, "something else", again=True), "only the last question is retried")
+
+    def test_page_text_keeps_the_reading_not_the_menus(self):
+        html = """<html><head><style>p{}</style><script>var x = "<p>no</p>";</script></head><body>
+            <nav><p>Home About Contact and more menu items here for the site</p></nav>
+            <h2>Getting rid of pest snails in an aquarium</h2>
+            <p>Overfeeding is the main cause: snails multiply on leftover food, so feed less.</p>
+            <p>Short.</p>
+            <ul><li>Put a blanched lettuce leaf in overnight and lift it out with the snails on it.</li></ul>
+            <footer><p>Copyright and cookie notice that goes on for a while here</p></footer></body></html>"""
+        text = chat.page_text(html)
+        self.assertIn("Getting rid of pest snails", text)
+        self.assertIn("Overfeeding is the main cause", text)
+        self.assertIn("blanched lettuce leaf", text)
+        for gone in ("menu items", "Copyright", "Short.", "var x"):
+            self.assertNotIn(gone, text)
+        self.assertLessEqual(len(chat.page_text("<p>" + "A long sentence here. " * 200 + "</p>", 300)), 300)
+
+    def test_results_go_with_the_question(self):
+        block = chat.results_block("snail issue", [{"title": "Snails", "url": "https://e.org/s", "host": "e.org",
+                                                    "content": "snippet", "page": "Feed less."}])
+        self.assertIn("[1] Snails (e.org)\nFeed less.", block)
+        self.assertTrue(block.rstrip().endswith("My question: snail issue"))
+
+    def test_only_public_hosts_are_read(self):
+        for private in ("localhost", "127.0.0.1", "192.168.1.76", "10.0.0.1"):
+            self.assertFalse(chat.public(private), private)
+        self.assertEqual(chat.read_page({"url": "http://192.168.1.76:8090/x", "content": "c"}),
+                         {"url": "http://192.168.1.76:8090/x", "content": "c"})
 
 
 class Status(unittest.TestCase):

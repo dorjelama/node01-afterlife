@@ -11,16 +11,20 @@ question needs current facts. No AI company sees anything: only searches leave y
 Run: python3 chat.py   (then open the address it prints; cron @reboot keeps it running)
 Standard library only.
 """
+import ipaddress
 import json
 import os
 import re
 import secrets
+import socket
 import threading
 import time
 import urllib.parse
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 OLLAMA = "http://127.0.0.1:11434/api/chat"
@@ -32,6 +36,11 @@ PORT = 8090
 # SearXNG on this server: the web search, with no account or key.
 SEARXNG = "http://127.0.0.1:8888/search"
 SEARCH_RESULTS = 5
+# Pages read for their text, how much of each, and how long one may take: a few seconds before the model starts.
+READ_PAGES = 3
+PAGE_CHARS = 1200
+PAGE_TIMEOUT = 6
+PAGE_BYTES = 600_000
 
 HOME = os.path.expanduser("~/aquarium-chat")
 CHATS = os.path.join(HOME, "chats")
@@ -151,27 +160,27 @@ def read_days():
 def knowledge(now_ms):
     sheet = read_text(SHEET).strip() or "(The owner has not written a care sheet yet.)"
     facts = [f["text"] for f in load_memory()]
-    past = [f"{c['at'][:10]}: {c['title']}" for c in list_chats()[:5]]
     parts = [
         "CARE SHEET (written by the owner; it is right)\n" + sheet,
         "REMEMBERED FROM EARLIER CHATS (the owner said these)\n" + ("\n".join("- " + f for f in facts) or "(nothing yet)"),
         "THE TANK NOW (from the phone's camera and care log)\n" + "\n".join(tank_lines(fetch_tank(), now_ms)),
         "LAST DAYS (camera measures for spotting change from day to day, not judgements: plants is only how much of "
         "the picture is plant)\n"
-        + ("\n".join(days_lines(read_days(), today=datetime.now().strftime("%Y-%m-%d"))) or "(no days yet)"),
-        "PAST CHATS\n" + ("\n".join(past) or "(none)"),
+        + ("\n".join(days_lines(read_days(), today=datetime.now().strftime("%Y-%m-%d"))) or "(no days yet)")
     ]
     return "\n\n".join(parts)
 
 
-SYSTEM = """You are an aquarium care helper for the owner's own tank, in a chat. Below is what is known about it.
-Answer from it when it covers the question, and say so. When it does not, say plainly that the data does not
-show it, and give general fishkeeping advice only as general advice. Never invent a measurement: there is no
-test kit, so ammonia, nitrite, nitrate, pH and temperature are unknown unless the owner says them. Keep answers
-short and practical.
+SYSTEM = """You are an experienced fishkeeper helping the owner look after their own tank, in a chat. Below is
+what is known about it. Use it where it is relevant, and say when you do. For everything else, give sound,
+practical fishkeeping advice. When the owner describes a problem, say what most likely causes it, and then what to
+do about it: at least three concrete steps, simplest first, then answer any question it raises yourself; end with
+the advice, not with questions back. Tie a problem to the care log or the camera only when they clearly explain it.
+Never invent a measurement: there is no test kit, so ammonia, nitrite, nitrate, pH and temperature are unknown
+unless the owner says them. Be concise.
 
 {knowledge}
-{results}
+
 Now: {now}"""
 
 GENERAL = """You are a helpful assistant in a chat, running privately on the owner's own computer. Answer clearly
@@ -180,23 +189,105 @@ numbers, quotes or links.
 
 WHAT YOU KNOW ABOUT THE OWNER (from earlier chats)
 {facts}
-{results}
+
 Now: {now}"""
 
-RESULTS = """
-WEB SEARCH RESULTS for "{query}" (searched just now)
+RESULTS = """I searched the web for this just now. The results, with text from the top pages:
+
 {lines}
-Answer from these results when they cover the question, citing them like [1] or [2]. If they do not answer it,
-say that the search did not find it, rather than guessing.
-"""
+
+Answer my question below from these results, preferring them over what you already know, and cite them like [1]
+or [2]. If they do not answer it, say so rather than guess.
+
+My question: {query}"""
 
 
 def results_block(query, results):
-    """Search results as the model reads them; empty when there are none."""
+    """Search results as the model reads them, in the owner's message beside the question; empty when none."""
     if not results:
         return ""
-    lines = "\n".join(f"[{i + 1}] {r['title']}: {r['content']} ({r['host']})" for i, r in enumerate(results))
+    lines = "\n\n".join(f"[{i + 1}] {r['title']} ({r['host']})\n{r.get('page') or r['content']}" for i, r in enumerate(results))
     return RESULTS.format(query=query, lines=lines)
+
+
+class _Text(HTMLParser):
+    """A page's readable text: paragraphs, list items and headings, not its menus, scripts or footers."""
+    KEEP = {"p", "li", "h1", "h2", "h3", "h4", "td", "blockquote"}
+    SKIP = {"script", "style", "nav", "header", "footer", "aside", "form", "noscript", "svg"}
+
+    def __init__(self):
+        super().__init__()
+        self.parts, self.skip, self.keep, self.buf = [], 0, 0, []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.SKIP:
+            self.skip += 1
+        elif tag in self.KEEP:
+            self.keep += 1
+
+    def handle_endtag(self, tag):
+        if tag in self.SKIP:
+            self.skip = max(0, self.skip - 1)
+        elif tag in self.KEEP:
+            self.keep = max(0, self.keep - 1)
+            if not self.keep:
+                line = re.sub(r"\s+", " ", "".join(self.buf)).strip()
+                if len(line) >= 40:
+                    self.parts.append(line)
+                self.buf = []
+
+    def handle_data(self, data):
+        if self.keep and not self.skip:
+            self.buf.append(data)
+
+
+def page_text(html, limit=PAGE_CHARS):
+    """The readable text of [html], cut at [limit] characters on a sentence's end where it can be."""
+    parser = _Text()
+    try:
+        parser.feed(html)
+    except Exception:
+        pass
+    text = " ".join(parser.parts)
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    end = cut.rfind(". ")
+    return cut[:end + 1] if end > limit // 2 else cut
+
+
+def public(host):
+    """Whether every address [host] resolves to is on the internet: a result must not lead the server into the LAN."""
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        return False
+    return bool(infos) and all(ipaddress.ip_address(i[4][0]).is_global for i in infos)
+
+
+def read_page(result):
+    """[result] with the readable text of its page added, if it can be had in a few seconds; as it was otherwise."""
+    url = result["url"]
+    host = urllib.parse.urlparse(url).hostname or ""
+    if not public(host):
+        return result
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (home chat)", "Accept": "text/html"})
+        with urllib.request.urlopen(req, timeout=PAGE_TIMEOUT) as r:
+            if "html" not in (r.headers.get("Content-Type") or ""):
+                return result
+            html = r.read(PAGE_BYTES).decode(r.headers.get_content_charset() or "utf-8", "replace")
+    except Exception:
+        return result
+    text = page_text(html)
+    return dict(result, page=text) if len(text) > len(result["content"]) else result
+
+
+def read_pages(results):
+    """The top [READ_PAGES] results read at once, in parallel; the rest keep their snippets."""
+    with ThreadPoolExecutor(READ_PAGES) as pool:
+        top = list(pool.map(read_page, results[:READ_PAGES]))
+    return top + results[READ_PAGES:]
 
 
 NEWS_WORDS = re.compile(r"\b(news|latest|headlines?|happening)\b", re.I)
@@ -239,6 +330,7 @@ def pick_results(found):
 DEEP_WORDS = re.compile(r"\b(why|how (do|can|should) i|what should|fix|explain|compare|plan|melt\w*|dying|died|dead|sick|"
                         r"disease|cloud\w*|algae|spots?|gasping|cycle|ammonia|nitrite|nitrate|treat\w*|stock\w*|"
                         r"add (a |more |some )?\w+|recommend\w*|advice|write|draft|essay|code|program\w*|script|"
+                        r"issues?|problems?|trouble|infest\w*|outbreak|plague|not working|won'?t|keeps? \w+ing|help me|"
                         r"analy\w*|difference between|pros and cons|step by step|solve|calculat\w*|prove)\b", re.I)
 # What makes a question the aquarium's, so it gets the tank's data.
 AQUA_WORDS = re.compile(r"\b(tank|aquarium|fish\w*|shrimp|snails?|plants?|algae|water change|filter|substrate|gravel|"
@@ -440,14 +532,26 @@ def list_chats():
 # -- answering -----------------------------------------------------------------------------------------------------
 
 
-def answer(chat_id, text, tier, want_search, send):
+def retry_base(messages, text, again):
+    """
+    The messages an answer builds on: for a retry of the last question ([again], Think harder or Search the web),
+    all but the exchange it replaces -- shown its own answer, a small model just says it again.
+    """
+    if again and len(messages) >= 2 and messages[-2]["role"] == "user" and messages[-2]["content"] == text:
+        return messages[:-2]
+    return messages
+
+
+def answer(chat_id, text, tier, want_search, send, again=False):
     """
     One exchange: route, search if wanted, answer in a stream of events, remember, save. [send] takes
-    (event, data). [tier] and [want_search] come from the page's buttons, else from [route].
+    (event, data). [tier] and [want_search] come from the page's buttons, else from [route]. [again] retries the
+    last question: the new answer replaces the old.
     """
     now_ms = int(time.time() * 1000)
     chat = (load_chat(chat_id) if chat_id else None) or {
         "id": uuid.uuid4().hex[:12], "title": text[:70], "at": datetime.now().isoformat(timespec="minutes"), "messages": []}
+    chat["messages"] = retry_base(chat["messages"], text, again)
     last = next((m for m in reversed(chat["messages"]) if m["role"] == "assistant"), None)
     auto_tier, aqua, auto_search = route(text, bool(last and last.get("aqua")))
     tier = auto_tier if tier is None else tier
@@ -465,7 +569,10 @@ def answer(chat_id, text, tier, want_search, send):
         send("status", "Searching the web…")
         results = search(text)
         send("sources", [{"title": r["title"], "url": r["url"], "host": r["host"]} for r in results])
-        if not results:
+        if results:
+            send("status", "Reading the top pages…")
+            results = read_pages(results)
+        else:
             send("status", "The web search found nothing, or is not running; answering without it.")
     send("tier", {"tier": tier, "name": TIER_NAMES[tier], "model": {0: None, 1: QUICK, 2: DEEP, 3: VISION}[tier],
                   "aqua": aqua, "search": bool(results)})
@@ -476,11 +583,12 @@ def answer(chat_id, text, tier, want_search, send):
         found = results_block(text, results)
         now = datetime.now().strftime("%A %d %B %Y, %H:%M")
         if aqua:
-            system = SYSTEM.format(knowledge=knowledge(now_ms), results=found, now=now)
+            system = SYSTEM.format(knowledge=knowledge(now_ms), now=now)
         else:
             facts = "\n".join("- " + f["text"] for f in load_memory()) or "(nothing yet)"
-            system = GENERAL.format(facts=facts, results=found, now=now)
-        messages = [{"role": "system", "content": system}] + history + [{"role": "user", "content": text}]
+            system = GENERAL.format(facts=facts, now=now)
+        # The results go in the message itself, beside the question: a small model heeds that more than the system.
+        messages = [{"role": "system", "content": system}] + history + [{"role": "user", "content": found or text}]
         images = None
         model, keep = {1: (QUICK, -1), 2: (DEEP, "5m"), 3: (VISION, "5m")}[tier]
         if tier == 3:
@@ -609,6 +717,7 @@ class Handler(BaseHTTPRequestHandler):
             tier = tier if tier in (0, 1, 2, 3) else None
             want_search = data.get("search")
             want_search = want_search if isinstance(want_search, bool) else None
+            again = data.get("again") is True
             chat_id = str(data.get("chat") or "")
             chat_id = chat_id if CHAT_ID.fullmatch(chat_id) else None
             # A stream of server-sent events, one exchange long.
@@ -632,7 +741,7 @@ class Handler(BaseHTTPRequestHandler):
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     gone[0] = True
                     return False
-            answer(chat_id, text, tier, want_search, send)
+            answer(chat_id, text, tier, want_search, send, again)
             return
         if rest == "api/memory/add":
             text = str(data.get("text", "")).strip()[:200]

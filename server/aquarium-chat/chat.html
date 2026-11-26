@@ -531,8 +531,9 @@ function fillSources(b, list) {
 }
 function fillActions(b, q, reply, tier, searched) {
   b.actions.replaceChildren(iconBtn('copy', 'Copy', () => copyText(reply)));
-  if (TIER_UP[tier] != null) b.actions.append(iconBtn('deeper', 'Think harder', () => ask(q, { tier: TIER_UP[tier], search: searched || undefined })));
-  if (!searched && tier !== 0 && tier !== 3) b.actions.append(iconBtn('globe', 'Search the web', () => ask(q, { tier, search: true })));
+  // A retry replaces this answer, like a regenerate, rather than asking the same question again below it.
+  if (TIER_UP[tier] != null) b.actions.append(iconBtn('deeper', 'Think harder', () => ask(q, { tier: TIER_UP[tier], search: searched || undefined, replace: b })));
+  if (!searched && tier !== 0 && tier !== 3) b.actions.append(iconBtn('globe', 'Search the web', () => ask(q, { tier, search: true, replace: b })));
 }
 
 const scroller = $('scroller');
@@ -544,11 +545,20 @@ const keepDown = () => { if (follow) scroller.scrollTop = scroller.scrollHeight;
 
 async function ask(q, opts = {}) {
   if (busy || !q.trim()) return;
+  // Only the last answer can be retried: the server replaces the last exchange.
+  if (opts.replace && opts.replace.t !== log.lastElementChild) opts.replace = null;
   setEmpty(false);
-  userTurn(q);
+  let b;
+  if (opts.replace) {
+    b = opts.replace;
+    for (const n of [...b.t.querySelectorAll('.memory-note')]) n.remove();
+    b.meta.replaceChildren(); b.sources.replaceChildren(); b.body.replaceChildren(); b.actions.replaceChildren();
+  } else {
+    userTurn(q);
+    b = botTurn();
+  }
   follow = true;
   keepDown();
-  const b = botTurn();
   const thinking = el('div', 'thinking');
   const label = el('span', null, 'Thinking');
   thinking.append(label);
@@ -565,7 +575,7 @@ async function ask(q, opts = {}) {
   let sources = [];
   let model = '';
   const tool = { search: $('tool-search').getAttribute('aria-pressed') === 'true' };
-  const body = { chat: chatId, text: q, tier: opts.tier ?? pick.tier, search: opts.search ?? (tool.search || undefined) };
+  const body = { chat: chatId, text: q, tier: opts.tier ?? pick.tier, search: opts.search ?? (tool.search || undefined), again: !!opts.replace };
   $('tool-search').setAttribute('aria-pressed', 'false');
   try {
     const res = await fetch('api/ask', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: ctrl.signal });
