@@ -89,6 +89,19 @@ def tank_lines(tank, now_ms):
     return out
 
 
+def tank_status(tank, now_ms):
+    """The tank in a few words for the sidebar: whether it is watched, and the next job due; None with no phone."""
+    if not tank:
+        return None
+    jobs = sorted(tank.get("jobs", []), key=lambda j: j["due"])
+    nxt = jobs[0] if jobs else None
+    due = None
+    if nxt:
+        days = (nxt["due"] - now_ms) / 86_400_000
+        due = f"{nxt['name']} overdue" if days < 0 else f"{nxt['name']} in {days:.0f} d" if days >= 1 else f"{nxt['name']} today"
+    return {"watching": bool(tank.get("watching")), "risk": tank.get("risk"), "next": due, "late": bool(nxt and nxt["due"] < now_ms)}
+
+
 def days_lines(rows, keep=7, today=None):
     """The last days from days.csv, compact. [today]'s row is only so far: the day is not over."""
     out = []
@@ -482,13 +495,17 @@ def answer(chat_id, text, tier, want_search, send):
                                 "the phone's rear camera. Say only what you can see in it; small fish and details are easy "
                                 "to get wrong, so say when you are unsure.)"}
         parts = []
+        stopped = False
         try:
             for piece in ollama_stream(model, messages, keep, 500 if tier == 2 else 300, images):
                 parts.append(piece)
-                send("token", piece)
+                # Leaving the loop closes the connection to Ollama, which stops it writing.
+                if not send("token", piece):
+                    stopped = True
+                    break
         except Exception as e:
             send("token", f"\n\n(The model on the server did not answer: {e})")
-        reply = "".join(parts).strip()
+        reply = "".join(parts).strip() + (" …(stopped)" if stopped else "")
     stamp = datetime.now().isoformat(timespec="minutes")
     chat["messages"] += [{"role": "user", "content": text, "at": stamp},
                          {"role": "assistant", "content": reply, "at": stamp, "tier": tier, "aqua": aqua,
@@ -570,6 +587,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, json.dumps(chat).encode()) if chat else self.reply(404, b"{}")
         if rest == "api/memory":
             return self.reply(200, json.dumps(load_memory()).encode())
+        if rest == "api/tank":
+            return self.reply(200, json.dumps(tank_status(fetch_tank(), int(time.time() * 1000))).encode())
         if rest == "api/sheet":
             return self.reply(200, json.dumps({"text": read_text(SHEET)}).encode())
         return self.reply(404, b"not found\n", "text/plain")
@@ -600,13 +619,20 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.close_connection = True
 
+            gone = [False]
+
             def send(event, payload):
-                self.wfile.write(f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode())
-                self.wfile.flush()
-            try:
-                answer(chat_id, text, tier, want_search, send)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+                """False once the page has gone (Stop, or closed): the answer is then finished without it."""
+                if gone[0]:
+                    return False
+                try:
+                    self.wfile.write(f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode())
+                    self.wfile.flush()
+                    return True
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    gone[0] = True
+                    return False
+            answer(chat_id, text, tier, want_search, send)
             return
         if rest == "api/memory/add":
             text = str(data.get("text", "")).strip()[:200]
@@ -621,6 +647,16 @@ class Handler(BaseHTTPRequestHandler):
             os.makedirs(HOME, exist_ok=True)
             with open(SHEET, "w", encoding="utf-8") as f:
                 f.write(str(data.get("text", ""))[:20000])
+            return self.reply(200, b"{}")
+        if rest == "api/chats/rename":
+            chat_id = str(data.get("id", ""))
+            title = str(data.get("title", "")).strip()[:120]
+            if CHAT_ID.fullmatch(chat_id) and title:
+                with LOCK:
+                    chat = load_chat(chat_id)
+                    if chat:
+                        chat["title"] = title
+                        write_json(chat_path(chat_id), chat)
             return self.reply(200, b"{}")
         if rest == "api/chats/delete":
             chat_id = str(data.get("id", ""))

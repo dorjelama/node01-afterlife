@@ -107,6 +107,13 @@ class Knowledge(unittest.TestCase):
         self.assertIn("lit 5.0 h so far today,", chat.days_lines(rows, today="2026-11-26")[0])
 
 
+class Status(unittest.TestCase):
+    def test_the_next_job(self):
+        st = chat.tank_status(TANK, NOW)
+        self.assertEqual({"watching": True, "risk": "building", "next": "Water change overdue", "late": True}, st)
+        self.assertIsNone(chat.tank_status(None, NOW))
+
+
 class Memory(unittest.TestCase):
     def test_new_facts_ignore_case_and_repeats(self):
         known = ["The owner has 6 neon tetras."]
