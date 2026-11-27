@@ -74,6 +74,9 @@ class Inbox(notes: List<Note> = emptyList()) {
      * repeat. One "cancel" for both, so there is nothing to remember about
      * which word stops which.
      */
+    /** Takes back every note that starts with [prefix], shown or waiting: one that no longer holds. */
+    fun withdraw(prefix: String): Boolean = notes.removeAll { it.text.startsWith(prefix) }
+
     fun cancelTimers(nowMs: Long): Boolean =
         notes.removeAll { (it.kind == Kind.TIMER && it.dueMs > nowMs) || it.repeatMs > 0 }
 

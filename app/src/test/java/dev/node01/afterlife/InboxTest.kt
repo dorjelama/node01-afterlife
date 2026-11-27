@@ -146,4 +146,15 @@ class InboxTest {
         val restored = Inbox.decode("$now\tStretch · drink water")
         assertEquals(Inbox.Note(now, "Stretch · drink water", Kind.NOTE), restored.due(now))
     }
+
+    @Test
+    fun aNoteThatNoLongerHoldsIsTakenBack() {
+        val inbox = Inbox()
+        inbox.add("The server is hot, 88 degrees.", 0, 0)
+        inbox.add("Buy fish food", 0, 1)
+        inbox.add("The server is hot, 91 degrees.", 60_000, 2)
+        assertTrue(inbox.withdraw("The server is hot"))
+        assertEquals(listOf("Buy fish food"), inbox.all.map { it.text })
+        assertFalse("nothing left to take back", inbox.withdraw("The server is hot"))
+    }
 }

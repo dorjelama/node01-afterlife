@@ -1869,13 +1869,15 @@ class NodeActivity : Activity() {
     private fun onServerTemp(celsius: Int) {
         serverTemp = celsius
         serverTempAtMs = SystemClock.elapsedRealtime()
-        // Once per hot spell, as a note to dismiss; it must cool well below before it can warn again.
-        // At 95 the server's node-temp.sh stops its AI, and the sparkle breaks.
+        // Once per hot spell, as a note; at 95 the server's node-temp.sh stops its AI, and the sparkle breaks.
+        // Cooled well below, the note takes itself back: a long run cycles hot and cool, and each spell's note
+        // would otherwise wait for a tap, one behind another.
         if (celsius >= SERVER_HOT_C && !serverHotWarned) {
             serverHotWarned = true
-            onNote("The server is hot, $celsius degrees.", 0)
+            onNote("$SERVER_HOT_NOTE, $celsius degrees.", 0)
         } else if (celsius < SERVER_HOT_C - 10) {
             serverHotWarned = false
+            if (inbox.withdraw(SERVER_HOT_NOTE)) saveInbox()
         }
         reevaluate()
     }
@@ -2482,6 +2484,7 @@ class NodeActivity : Activity() {
 
         /** The server's CPU (an i7-5500U, critical at 105) this hot: warn. node-temp.sh stops its AI at 95. */
         const val SERVER_HOT_C = 85
+        const val SERVER_HOT_NOTE = "The server is hot"
 
         /** Camera view frames a slow viewer may fall behind by before frames are dropped for it. */
         const val CAM_VIEW_QUEUE = 2
