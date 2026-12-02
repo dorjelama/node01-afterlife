@@ -13,6 +13,7 @@ Standard library only.
 """
 import ipaddress
 import json
+import math
 import os
 import re
 import secrets
@@ -38,7 +39,11 @@ SEARXNG = "http://127.0.0.1:8888/search"
 SEARCH_RESULTS = 5
 # Pages read for their text, how much of each, and how long one may take: a few seconds before the model starts.
 READ_PAGES = 3
-PAGE_CHARS = 1200
+# What the model reads of all the pages together: their best passages, by BM25 against the search. Less to read is
+# a sooner answer on this CPU; the best passages rather than the first is a right one.
+PASSAGES_CHARS = 1500
+PASSAGE_CHARS = 450
+PASSAGES_PER_PAGE = 3
 PAGE_TIMEOUT = 6
 PAGE_BYTES = 600_000
 
@@ -242,19 +247,14 @@ class _Text(HTMLParser):
             self.buf.append(data)
 
 
-def page_text(html, limit=PAGE_CHARS):
-    """The readable text of [html], cut at [limit] characters on a sentence's end where it can be."""
+def page_parts(html):
+    """The readable paragraphs of [html]."""
     parser = _Text()
     try:
         parser.feed(html)
     except Exception:
         pass
-    text = " ".join(parser.parts)
-    if len(text) <= limit:
-        return text
-    cut = text[:limit]
-    end = cut.rfind(". ")
-    return cut[:end + 1] if end > limit // 2 else cut
+    return parser.parts
 
 
 def public(host):
@@ -280,15 +280,83 @@ def read_page(result):
             html = r.read(PAGE_BYTES).decode(r.headers.get_content_charset() or "utf-8", "replace")
     except Exception:
         return result
-    text = page_text(html)
-    return dict(result, page=text) if len(text) > len(result["content"]) else result
+    return dict(result, passages=passages(page_parts(html)))
 
 
-def read_pages(results):
-    """The top [READ_PAGES] results read at once, in parallel; the rest keep their snippets."""
+def passages(parts):
+    """[parts] as passages of at most [PASSAGE_CHARS], without headings: a long paragraph split between its sentences."""
+    out = []
+    # A heading names every word of the question and answers none of it.
+    for part in (p for p in parts if len(p) >= 100 or p.rstrip()[-1:] in ".!?"):
+        chunk = ""
+        for sentence in re.split(r"(?<=[.!?])\s+", part):
+            if chunk and len(chunk) + len(sentence) >= PASSAGE_CHARS:
+                out.append(chunk)
+                chunk = ""
+            chunk = (chunk + " " + sentence).strip()[:PASSAGE_CHARS]
+        if chunk:
+            out.append(chunk)
+    return out
+
+
+STOP_WORDS = set("""a an and are as at be by can do does for from has have how i in is it its my of on or so that the
+their them there these they this to was we what when where which who why will with you your""".split())
+
+
+def terms(text):
+    """The words of [text] that say what it is about, their endings cut so "breeding" finds "breed"."""
+    # shortcut: a crude stemmer ("breeding", "breeds" -> "breed"); a real one if questions miss on word forms.
+    return [re.sub(r"(ing|ed|es|s)$", "", w) if len(w) > 4 else w
+            for w in re.findall(r"[a-z0-9]+", text.lower()) if w not in STOP_WORDS]
+
+
+def bm25(query, docs, k1=1.5, b=0.75):
+    """Each of [docs]' BM25 score for [query]: words the query has, the rarer among the docs the more they count."""
+    bags = [terms(d) for d in docs]
+    if not bags:
+        return []
+    avg = sum(map(len, bags)) / len(bags) or 1
+    q = set(terms(query))
+    df = {t: sum(t in bag for bag in bags) for t in q}
+    idf = {t: math.log(1 + (len(bags) - n + 0.5) / (n + 0.5)) for t, n in df.items()}
+    scores = []
+    for bag in bags:
+        score = 0.0
+        for t in q:
+            f = bag.count(t)
+            if f:
+                score += idf[t] * f * (k1 + 1) / (f + k1 * (1 - b + b * len(bag) / avg))
+        scores.append(score)
+    return scores
+
+
+def best_passages(query, results):
+    """
+    The pages' passages that best answer [query], [PASSAGES_CHARS] of them in all and at most [PASSAGES_PER_PAGE]
+    from a page, set as each result's "page" in the order the page has them; a page with none keeps its snippet.
+    """
+    pool = [(i, j, p) for i, r in enumerate(results) for j, p in enumerate(r.get("passages", []))]
+    scores = bm25(query, [p for _, _, p in pool])
+    chosen, used, per_page = set(), 0, {}
+    for (i, j, p), score in sorted(zip(pool, scores), key=lambda x: -x[1]):
+        if score <= 0 or used + len(p) > PASSAGES_CHARS or per_page.get(i, 0) == PASSAGES_PER_PAGE:
+            continue
+        chosen.add((i, j))
+        used += len(p)
+        per_page[i] = per_page.get(i, 0) + 1
+    out = []
+    for i, r in enumerate(results):
+        r = {k: v for k, v in r.items() if k != "passages"}
+        page = " … ".join(p for j, p in enumerate(results[i].get("passages", [])) if (i, j) in chosen)
+        out.append(dict(r, page=page) if page else r)
+    return out
+
+
+def read_pages(results, query):
+    """The top [READ_PAGES] results read at once, in parallel, and the passages best for [query] kept."""
     with ThreadPoolExecutor(READ_PAGES) as pool:
         top = list(pool.map(read_page, results[:READ_PAGES]))
-    return top + results[READ_PAGES:]
+    return best_passages(query, top + results[READ_PAGES:])
 
 
 NEWS_WORDS = re.compile(r"\b(news|latest|headlines?|happening)\b", re.I)
@@ -671,7 +739,7 @@ def answer(chat_id, text, tier, want_search, send, again=False, chosen=None):
         send("sources", [{"title": r["title"], "url": r["url"], "host": r["host"]} for r in results])
         if results:
             send("status", "Reading the top pages…")
-            results = read_pages(results)
+            results = read_pages(results, query)
         else:
             send("status", "The web search found nothing, or is not running; answering without it.")
     model = chosen["name"] if chosen else {0: None, 1: QUICK, 2: DEEP, 3: VISION}[tier]

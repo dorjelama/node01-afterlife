@@ -12,7 +12,8 @@ Scores, per question and in all:
 """
 import json, os, re, sys, time, urllib.parse, urllib.request
 
-sys.path.insert(0, os.path.expanduser("~/aquarium-chat-app"))
+# CHAT_APP: a copy of the chat to test before it goes live.
+sys.path.insert(0, os.path.expanduser(os.environ.get("CHAT_APP", "~/aquarium-chat-app")))
 import chat  # noqa: E402
 
 MODEL = "qwen2.5:3b"
@@ -58,7 +59,7 @@ def chat_pipeline(q, before=None):
     history = [{"role": "user", "content": before}] if before else []
     query = q if PLAIN else chat.search_query(q, history, chat.route(q, bool(before and chat.route(before)[1]))[1])
     print(f"      search: {query!r}", flush=True)
-    results = chat.read_pages(chat.search(query))
+    results = chat.read_pages(chat.search(query), query)
     given = chat.results_block(q, results)
     searched = time.time() - t
     t = time.time()

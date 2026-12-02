@@ -134,13 +134,33 @@ class Improvements(unittest.TestCase):
             <p>Short.</p>
             <ul><li>Put a blanched lettuce leaf in overnight and lift it out with the snails on it.</li></ul>
             <footer><p>Copyright and cookie notice that goes on for a while here</p></footer></body></html>"""
-        text = chat.page_text(html)
+        text = " ".join(chat.page_parts(html))
         self.assertIn("Getting rid of pest snails", text)
         self.assertIn("Overfeeding is the main cause", text)
         self.assertIn("blanched lettuce leaf", text)
         for gone in ("menu items", "Copyright", "Short.", "var x"):
             self.assertNotIn(gone, text)
-        self.assertLessEqual(len(chat.page_text("<p>" + "A long sentence here. " * 200 + "</p>", 300)), 300)
+
+    def test_long_paragraphs_become_passages(self):
+        cut = chat.passages(["A long sentence here. " * 100, "Short one, but long enough."])
+        self.assertTrue(all(len(p) <= chat.PASSAGE_CHARS for p in cut))
+        self.assertTrue(all(p.endswith(".") for p in cut), "split between sentences")
+        self.assertEqual("Short one, but long enough.", cut[-1])
+        self.assertEqual([], chat.passages(["Neon Tetra Water Temperature Requirements"]), "a heading is no answer")
+
+    def test_the_best_passages_not_the_first(self):
+        pages = [{"title": "Corydoras", "url": "https://a.org", "host": "a.org", "content": "snippet a", "passages": [
+                     "Corydoras are peaceful catfish from South America, kept in groups of six or more.",
+                     "Cookie notice: this site uses cookies to improve your experience.",
+                     "When breeding, the female lays sticky eggs on the glass and on broad plant leaves."]},
+                 {"title": "Other", "url": "https://b.org", "host": "b.org", "content": "snippet b",
+                  "passages": ["Subscribe to our newsletter for weekly deals on aquarium gear."]}]
+        best = chat.best_passages("corydoras breeding eggs", pages)
+        self.assertIn("lays sticky eggs", best[0]["page"])
+        self.assertNotIn("Cookie", best[0]["page"])
+        self.assertNotIn("page", best[1], "nothing on the question: the snippet stays")
+        self.assertNotIn("passages", best[0])
+        self.assertEqual([], chat.bm25("q", []))
 
     def test_results_go_with_the_question(self):
         block = chat.results_block("snail issue", [{"title": "Snails", "url": "https://e.org/s", "host": "e.org",
