@@ -39,9 +39,19 @@ object Lookup {
     fun newsNotes(question: String): String? =
         headlines(newsTopic(question))?.joinToString(". ")?.take(MAX_CHARS)
 
-    /** The notes a spoken question is answered from: the news for now, else Wikipedia, else the news; null if none. */
-    fun notesFor(question: String): String? =
-        if (wantsNews(question)) newsNotes(question) else notes(question) ?: newsNotes(question)
+    /**
+     * The notes a spoken question is answered from: DJSERVER's web search at [server], the one the chat uses, else
+     * the news for now, else Wikipedia, else the news; null if none. Blocking, and never throws.
+     */
+    fun notesFor(question: String, server: String? = null): String? =
+        server?.let { serverNotes(it, question) }
+            ?: if (wantsNews(question)) newsNotes(question) else notes(question) ?: newsNotes(question)
+
+    /** What DJSERVER's search found for [question]; [server] is its address up to the question. Null if nothing. */
+    fun serverNotes(server: String, question: String): String? = runCatching {
+        val json = JSONObject(get(server + URLEncoder.encode(question, "UTF-8"), SERVER_TIMEOUT_MS) ?: return null)
+        json.optString("notes").trim().ifEmpty { null }
+    }.getOrNull()
 
     /** Whether [question] is about what is happening now: one for the news, not an encyclopaedia. */
     fun wantsNews(question: String): Boolean = question.lowercase().split(NOT_A_WORD).any { it in NOW }
@@ -80,10 +90,10 @@ object Lookup {
     }
 
     /** The body of a 200 reply, or null. Under a generic client name: NODE never says whose phone it is. */
-    private fun get(url: String): String? {
+    private fun get(url: String, readMs: Int = TIMEOUT_MS): String? {
         val connection = (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = TIMEOUT_MS
-            readTimeout = TIMEOUT_MS
+            readTimeout = readMs
             setRequestProperty("User-Agent", "NODE-Companion")
         }
         try {
@@ -161,6 +171,8 @@ object Lookup {
     private val BACK = setOf("he", "she", "it", "its", "they", "them", "their", "his", "her", "him", "there", "that")
 
     private const val TIMEOUT_MS = 8_000
+    // The server rewrites the question, searches, and reads the top pages: a few seconds, up to about fifteen.
+    private const val SERVER_TIMEOUT_MS = 20_000
     // Two: the model reads about 15 words a second on the server, and the answer waits for all of them.
     private const val MAX_SENTENCES = 2
     private const val STEM = 6

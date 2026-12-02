@@ -56,6 +56,13 @@ class Search(unittest.TestCase):
         self.assertEqual("q", chat.clean_query(" ".join(["word"] * 17), "q"), "a ramble: the message itself")
         self.assertEqual("Nepal news", chat.clean_query("Nepal", "latest news about Nepal?"), "news stays news")
 
+    def test_spoken_notes_from_passages_else_snippets(self):
+        read = [{"content": "snip a", "page": "Kathmandu is the capital of Nepal."}, {"content": "snip b"}]
+        self.assertEqual("Kathmandu is the capital of Nepal.", chat.notes_text(read))
+        self.assertEqual("snip a snip b", chat.notes_text([{"content": "snip a"}, {"content": "snip b"}, {"content": ""}]))
+        self.assertEqual(chat.SPOKEN_CHARS, len(chat.notes_text([{"content": "x" * 2000}])))
+        self.assertEqual("", chat.notes_text([]))
+
     def test_picks_usable_results(self):
         found = [{"title": "Neon tetra care", "url": "https://example.org/neon", "content": "Keep them   at 22-26 C."},
                  {"title": "No link", "url": "javascript:alert(1)", "content": "x"},

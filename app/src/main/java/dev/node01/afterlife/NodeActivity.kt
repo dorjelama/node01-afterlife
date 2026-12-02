@@ -1489,7 +1489,7 @@ class NodeActivity : Activity() {
                     val q = (if (leans) model.standalone(text) else null) ?: text
                     search = q
                     // Only the search goes online: the answer is written here, on the phone.
-                    notes = Lookup.notesFor(q)
+                    notes = Lookup.notesFor(q, searchServer)
                     notes?.let { model.answer(text, it, leans) }
                 }
             }
@@ -2067,6 +2067,9 @@ class NodeActivity : Activity() {
     }
 
     /** Independent of the camera: a busy port must not blind the face. */
+    /** DJSERVER's web search, the chat's (server/aquarium-chat), asked with this phone's own LAN key. */
+    private val searchServer get() = "${Rephraser.SERVER.substringBeforeLast(':')}:8090/$urlKey/api/search?q="
+
     private fun startServer() {
         if (server != null) return
         // Requests arrive on the server's threads. Each is handed to the main
@@ -2094,7 +2097,7 @@ class NodeActivity : Activity() {
             onWatch = { watch -> mainExecutor.execute { if (server === http) onWatch(watch) } },
             tank = ::tankJson,
             // For the search test set (server/search-eval): what a spoken question would be answered from.
-            lookup = { q -> JSONObject().put("notes", Lookup.notesFor(q) ?: JSONObject.NULL).toString() },
+            lookup = { q -> JSONObject().put("notes", Lookup.notesFor(q, searchServer) ?: JSONObject.NULL).toString() },
             onTank = { form -> mainExecutor.execute { if (server === http) onTankSetUp(form) } },
             onTankDone = { job ->
                 mainExecutor.execute {

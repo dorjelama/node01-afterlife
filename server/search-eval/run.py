@@ -2,7 +2,7 @@
 """The search test set: each question through the chat's search and the phone's, then answered; scored and timed.
 
 Run on the server, beside the chat (it imports chat.py for the chat's own search) and the collector's phone
-address: python3 run.py [--plain] [questions.jsonl] > results.txt. Answers come from the quick model, qwen2.5:3b, for both,
+address: python3 run.py [--plain] [--phone] [questions.jsonl] > results.txt. Answers come from the quick model, qwen2.5:3b, for both,
 so the score is the search's, not the model's. Waits whenever the CPU is hot, so a cooling stop never spoils a run.
 
 Scores, per question and in all:
@@ -19,7 +19,9 @@ import chat  # noqa: E402
 MODEL = "qwen2.5:3b"
 # --plain: search the question as asked, as the chat did before it rewrote questions (the baseline).
 PLAIN = "--plain" in sys.argv
-ARGS = [a for a in sys.argv[1:] if a != "--plain"]
+# --phone: the phone's half alone.
+PHONE_ONLY = "--phone" in sys.argv
+ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
 PHONE = open(os.path.expanduser("~/.config/node-collect")).read().strip()
 TEMP = "/sys/class/thermal/thermal_zone0/temp"
 # The phone's own answering instructions and length, as Rephraser.TALKING and TALK_TOKENS have them.
@@ -84,7 +86,7 @@ def main():
     path = ARGS[0] if ARGS else os.path.join(os.path.dirname(os.path.abspath(__file__)), "questions.jsonl")
     questions = [json.loads(line) for line in open(path, encoding="utf-8") if line.strip()]
     totals = {}
-    for name, run in (("phone", phone_pipeline), ("chat", chat_pipeline)):
+    for name, run in (("phone", phone_pipeline),) + (() if PHONE_ONLY else (("chat", chat_pipeline),)):
         rows = []
         print(f"\n===== {name}", flush=True)
         for item in questions:

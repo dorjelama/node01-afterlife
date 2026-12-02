@@ -44,6 +44,8 @@ READ_PAGES = 3
 PASSAGES_CHARS = 1500
 PASSAGE_CHARS = 450
 PASSAGES_PER_PAGE = 3
+# What NODE reads aloud from: its model answers in a sentence, and reads about 15 words a second first.
+SPOKEN_CHARS = 600
 PAGE_TIMEOUT = 6
 PAGE_BYTES = 600_000
 
@@ -330,16 +332,16 @@ def bm25(query, docs, k1=1.5, b=0.75):
     return scores
 
 
-def best_passages(query, results):
+def best_passages(query, results, budget=PASSAGES_CHARS):
     """
-    The pages' passages that best answer [query], [PASSAGES_CHARS] of them in all and at most [PASSAGES_PER_PAGE]
+    The pages' passages that best answer [query], [budget] characters of them in all and at most [PASSAGES_PER_PAGE]
     from a page, set as each result's "page" in the order the page has them; a page with none keeps its snippet.
     """
     pool = [(i, j, p) for i, r in enumerate(results) for j, p in enumerate(r.get("passages", []))]
     scores = bm25(query, [p for _, _, p in pool])
     chosen, used, per_page = set(), 0, {}
     for (i, j, p), score in sorted(zip(pool, scores), key=lambda x: -x[1]):
-        if score <= 0 or used + len(p) > PASSAGES_CHARS or per_page.get(i, 0) == PASSAGES_PER_PAGE:
+        if score <= 0 or used + len(p) > budget or per_page.get(i, 0) == PASSAGES_PER_PAGE:
             continue
         chosen.add((i, j))
         used += len(p)
@@ -352,11 +354,31 @@ def best_passages(query, results):
     return out
 
 
-def read_pages(results, query):
+def read_pages(results, query, budget=PASSAGES_CHARS):
     """The top [READ_PAGES] results read at once, in parallel, and the passages best for [query] kept."""
     with ThreadPoolExecutor(READ_PAGES) as pool:
         top = list(pool.map(read_page, results[:READ_PAGES]))
-    return best_passages(query, top + results[READ_PAGES:])
+    return best_passages(query, top + results[READ_PAGES:], budget)
+
+
+def spoken_notes(question):
+    """
+    For NODE on the phone: what the web says about a spoken [question], searched and read as the chat does it, in
+    [SPOKEN_CHARS]; "" when nothing was found. The phone answers from these, or from its own lookup without them.
+    """
+    query = search_query(question, [], route(question)[1])
+    return {"query": query, "notes": notes_text(read_pages(search(query), query, SPOKEN_CHARS))}
+
+
+def notes_text(results):
+    """The pages' best passages, or the top snippets when no page had any, as one text of [SPOKEN_CHARS]."""
+    found = [r["page"] for r in results if r.get("page")] or [r["content"] for r in results[:3] if r["content"]]
+    return " ".join(found)[:SPOKEN_CHARS]
+
+
+def phone_key():
+    """The phone's own LAN key, from its address in the collector's config: NODE searches here with it."""
+    return urllib.parse.urlparse(phone_base() or "").path.strip("/")
 
 
 NEWS_WORDS = re.compile(r"\b(news|latest|headlines?|happening)\b", re.I)
@@ -860,6 +882,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         rest = self.rest()
+        path = self.path.split("?")[0]
+        # The search NODE asks with its own key, which this server already has: no second secret on the phone.
+        pk = phone_key()
+        if rest == "api/search" or (rest is None and pk and secrets.compare_digest(path.encode(), f"/{pk}/api/search".encode())):
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("q", [""])[0].strip()[:300]
+            return self.reply(200, json.dumps(spoken_notes(q)).encode()) if q else self.reply(400, b"{}")
         if rest is None:
             return self.reply(404, b"not found\n", "text/plain")
         if rest == "":
