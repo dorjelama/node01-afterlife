@@ -8,9 +8,9 @@ Started 2026-12-03. Tick each box once it is built, tested and checked on the ph
   - [x] Built, unit-tested, installed on the phone
   - [x] Hook switched in ~/.claude/settings.json (2026-12-03)
   - [x] You: say "allow" to NODE during a real permission prompt, and see Claude carry on
-  - [ ] You: check whether Claude's prompt still shows on the PC while NODE waits
+  - [x] You: check whether Claude's prompt still shows on the PC while NODE waits: it does not, so the wait is now 15 s, plus 15 s from a tap to answer
 - [x] One command at a time: never "always allow", never automatic
-- [x] If NODE does not answer in 50 s, Claude Code asks on the PC as before (tested: empty reply after 50 s)
+- [x] If NODE does not answer in 15 s (or 15 s after a tap to answer), Claude Code asks on the PC as before
 - [x] An answer at the PC releases NODE's wait (tested: released 4 s later, at the next event)
 - [x] Hook lines on the browser page and README updated
 
@@ -38,4 +38,4 @@ Built, unit-tested and installed 2026-12-03. Each box is ticked once you have tr
   (changed from "help mentions them all", which would have made help long again)
 
 ## 6. Easier to find the browser page
-- [ ] Give the phone a fixed address in the router and bookmark the page (no code)
+- [x] Give the phone a fixed address in the router and bookmark the page (no code; done 2026-12-03)

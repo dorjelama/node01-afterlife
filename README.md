@@ -100,7 +100,8 @@ have. The phone's own page shows this block with your address filled in, and cop
 - **Answer Claude from NODE.** `PermissionRequest` waits: NODE reads out what Claude wants,
   and you tap, wait for the blip and say **"allow"** (or "yes", "go ahead") or **"deny"** (or
   "no", "don't") — the whole sentence, nothing else. It allows that one call only, never
-  "always". No answer in 50 seconds, an answer at the PC first, or a phone that is off (curl
+  "always". Claude shows nothing on the PC while NODE waits, so it waits only 15 seconds, or 15
+  seconds from your tap once you start answering. No answer by then, or a phone that is off (curl
   gives up connecting after 2 seconds), and Claude asks on the PC as it always did.
 - `PermissionRequest` and the `permission_prompt`, `elicitation_dialog` and
   `agent_needs_input` notifications mean **needs you**. The next `PostToolUse` — Claude

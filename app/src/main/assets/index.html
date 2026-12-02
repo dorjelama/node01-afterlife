@@ -195,7 +195,7 @@ thinking and narrowing its eyes while Claude works.</p>
 <p>Add these hooks to <code>~/.claude/settings.json</code> on the PC, merged into any
 <code>hooks</code> you already have. Each runs in the background and gives up after
 2 seconds, so a sleeping phone never slows Claude down — except <code>PermissionRequest</code>,
-which waits up to a minute so you can say <b>allow</b> or <b>deny</b> to NODE. The address is
+which waits 15 seconds (more once you tap to answer) so you can say <b>allow</b> or <b>deny</b> to NODE. The address is
 filled in for this phone.</p>
 <textarea id="hooks" readonly spellcheck="false" aria-label="Hook settings"></textarea>
 <div class="row">
@@ -433,7 +433,7 @@ const hook = { type: 'command', command, async: true };
 const events = ['UserPromptSubmit', 'Notification', 'PostToolUse',
   'PostToolUseFailure', 'Stop', 'SessionEnd'];
 const settings = { hooks: Object.fromEntries(events.map((e) => [e, [{ hooks: [hook] }]])) };
-// Not in the background: it waits up to a minute for "allow" or "deny" said to NODE.
+// Not in the background: it waits 15 s for "allow" or "deny" said to NODE, more while you answer.
 // An absent phone fails to connect within 2 seconds, and Claude asks on the PC as usual.
 const ask = "curl.exe -s --connect-timeout 2 -m 60 -H Content-Type:application/json --data-binary '@-' " + base + 'claude/ask';
 settings.hooks.PermissionRequest = [{ hooks: [{ type: 'command', command: ask, timeout: 70 }] }];

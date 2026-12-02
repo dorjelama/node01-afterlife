@@ -43,6 +43,7 @@ import java.time.format.TextStyle
 import java.util.Locale
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import kotlin.concurrent.thread
 import org.json.JSONArray
 import org.json.JSONObject
@@ -88,6 +89,10 @@ class NodeActivity : Activity() {
      * with the answer or with null to let Claude ask on the PC instead.
      */
     private val asking = LinkedHashMap<String, CompletableFuture<Boolean?>>()
+
+    /** Set when you tap to answer a waiting request; read on the hooks' connection threads. */
+    @Volatile
+    private var answeringUntilMs = 0L
     private val inbox by lazy { Inbox.decode(prefs.getString(KEY_INBOX, null)) }
     private val tasks by lazy { Tasks.decode(prefs.getString(KEY_TASKS, null)) }
 
@@ -1293,6 +1298,8 @@ class NodeActivity : Activity() {
     private fun canListen() = granted(Manifest.permission.RECORD_AUDIO) && listener?.available == true
 
     private fun startListening() {
+        // Tapped to answer Claude: keep its request open while you speak.
+        if (asking.isNotEmpty()) answeringUntilMs = SystemClock.elapsedRealtime() + ANSWER_GRACE_MS
         // A background session holds the recognizer: end it before starting this one.
         if (wakeSession) {
             listener?.cancel()
@@ -1762,11 +1769,14 @@ class NodeActivity : Activity() {
 
     /**
      * On a connection thread: shows a permission request like any other, then
-     * holds the hook for up to [ASK_WAIT_MS] for "allow" or "deny". Null when
-     * no answer came, so Claude asks on the PC as it always did.
+     * holds the hook for up to [ASK_WAIT_MS] for "allow" or "deny" -- longer
+     * while you are answering ([answeringUntilMs]). Null when no answer came,
+     * so Claude asks on the PC as it always did. Claude shows nothing on the
+     * PC while the hook waits, so the wait is kept short.
      */
     private fun askClaude(http: HttpServer, fields: Map<String, String>): String? {
         val id = fields[ClaudeSessions.SESSION_ID] ?: return null
+        val startMs = SystemClock.elapsedRealtime()
         val answer = CompletableFuture<Boolean?>()
         mainExecutor.execute {
             if (server !== http) {
@@ -1777,10 +1787,18 @@ class NodeActivity : Activity() {
                 onClaude(fields)
             }
         }
-        val allow = try {
-            answer.get(ASK_WAIT_MS, TimeUnit.MILLISECONDS)
-        } catch (e: Exception) {
-            null // timed out, or the activity stopped
+        var allow: Boolean? = null
+        while (true) {
+            val leftMs = maxOf(startMs + ASK_WAIT_MS, answeringUntilMs) - SystemClock.elapsedRealtime()
+            if (leftMs <= 0) break
+            allow = try {
+                answer.get(leftMs, TimeUnit.MILLISECONDS)
+            } catch (e: TimeoutException) {
+                continue // a tap may have bought more time
+            } catch (e: Exception) {
+                null // the activity stopped
+            }
+            break
         }
         mainExecutor.execute { asking.remove(id, answer) }
         return allow?.let { Approval.decision(it) }
@@ -2496,8 +2514,14 @@ class NodeActivity : Activity() {
         /** At most one sad face this often: a run of failures is one wince, not a sulk. */
         const val WINCE_GAP_MS = 30_000L
 
-        /** How long a permission request waits for "allow" or "deny"; the hook's curl gives up at 60 s. */
-        const val ASK_WAIT_MS = 50_000L
+        /**
+         * How long a permission request waits for "allow" or "deny". Claude's own
+         * prompt does not show on the PC meanwhile, so this is short; the hook's curl gives up at 60 s.
+         */
+        const val ASK_WAIT_MS = 15_000L
+
+        /** A tap while a request waits keeps it open this long from then, to hear the answer out. */
+        const val ANSWER_GRACE_MS = 15_000L
 
         /** Hook events after which a waiting permission request is no longer the question. */
         val MOVED_ON = setOf("UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop", "SessionEnd")
