@@ -442,6 +442,26 @@ from the top five results and cites them as [1], [2], listed under the answer as
 answer has **Search the web**. Install it once, without sudo: `sh server/searxng-install.sh` on the
 server; it listens on 127.0.0.1:8888 only.
 
+How a search goes, for the chat and for NODE alike (NODE asks the chat's search with its own key,
+and falls back to Wikipedia and Google News when the server is off):
+
+1. **The question is rewritten** into a search by the quick model, about 2 s: "when was she born"
+   after Harry Potter becomes "when was j.k.rowling born"; a tank question gets "aquarium" in it.
+2. **Your fishkeeping notes first.** For a question about the tank, the best paragraphs of
+   `fishkeeping.md` and your care sheet come first, when they cover the question; NODE then skips
+   the web altogether.
+3. **The web, in English**, trusted sites first (reference, news agencies, fishkeeping sites), no
+   videos or social sites, news from the past week. A search or a page seen in the last day (an
+   hour for news) comes from memory.
+4. **The best passages, not the first.** The top three pages are read and every passage scored
+   against the search (BM25); the model reads the best 1,500 characters in all, NODE 600.
+5. **Your votes.** 👍 or 👎 under an answer, or "that's wrong" said to NODE within ten minutes of
+   its answer, or typed to the chat. A site with two more 👎 than 👍 goes after the others.
+
+`server/search-eval/` measures it: thirty-odd real questions with their expected answers, run
+through both the phone's search and the chat's (`python3 run.py`, on the server), scoring whether
+the search found the answer, whether the answer said it, and how long each took.
+
 **Memory.** The conversation itself; lasting facts about your tank and about you ("The owner has 6
 neon tetras.", "The owner lives in Kathmandu."), which the quick model picks out of what you say
 and saves at once, each shown as *Remembered: …* with **Undo**, and all listed under **Memory**
@@ -463,7 +483,7 @@ Long answers heat the laptop's CPU to the high 80s °C: keep its vents clear.
 **Run it** on the server, where the collector already keeps the phone's address:
 
 ```bash
-mkdir -p ~/aquarium-chat-app && cp server/aquarium-chat/chat.py server/aquarium-chat/chat.html ~/aquarium-chat-app/
+mkdir -p ~/aquarium-chat-app && cp server/aquarium-chat/chat.py server/aquarium-chat/chat.html server/aquarium-chat/fishkeeping.md ~/aquarium-chat-app/
 ollama pull llama3.1:8b
 (crontab -l; echo "@reboot cd $HOME/aquarium-chat-app && /usr/bin/python3 chat.py >> $HOME/aquarium-chat/server.log 2>&1") | crontab -
 cd ~/aquarium-chat-app && python3 chat.py      # prints the address, with its key, once
@@ -472,6 +492,26 @@ cd ~/aquarium-chat-app && python3 chat.py      # prints the address, with its ke
 It answers on port 8090, at an address with a random key in it, like the phone's page: plain
 HTTP, for your own network only. Chats, memory, the care sheet and its pid live in
 `~/aquarium-chat/`. `python3 -m unittest test_chat` tests the parts that decide things.
+
+**Looking after search**, now and then:
+
+- **Read the 👎s**, say once a month: `grep '"good": false' ~/aquarium-chat/feedback.jsonl`. Each
+  has the question, the search it became, the sites and the answer. Then fix the cause: a wrong
+  or missing paragraph in `fishkeeping.md`; a site for `SKIP_HOSTS` or `TRUSTED_HOSTS` in
+  `chat.py`; or the question itself, with the answer you expect, added to
+  `server/search-eval/questions.jsonl`, so `run.py` checks it from then on. A 👎 that was the
+  model's fault, not the search's, is fixed by **Think harder**, not here.
+- **Edit the notes** in `server/aquarium-chat/fishkeeping.md` and copy it to `~/aquarium-chat-app/`:
+  it is read afresh for every question. One topic a paragraph, under a `##` heading, in the words
+  you would ask with.
+- **See which sites are pushed down**:
+  `cd ~/aquarium-chat-app && python3 -c "import chat; print(chat.doubted_hosts())"`.
+  A vote taken back (press it again) or changed no longer counts. To forgive a site outright,
+  delete its lines: `grep -v '"example.com"' feedback.jsonl > f && mv f feedback.jsonl` in
+  `~/aquarium-chat/`.
+- **After a change to the search**, run `python3 run.py > after.txt` in `server/search-eval/` on the
+  server and compare its totals with the last run's; a step that lowers them is undone.
+- **The day's memory** of searches and pages is cleared by restarting the chat.
 
 ## Webcam mode
 
