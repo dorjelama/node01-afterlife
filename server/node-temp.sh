@@ -10,6 +10,11 @@ START_C=70
 SENSOR=/sys/class/thermal/thermal_zone0/temp    # x86_pkg_temp, the CPU package
 CONFIG=/home/dorje/.config/node-collect
 MARK=/run/node-temp-stopped-ollama
+# Turbo off: a little slower, but the laptop then mostly stays under STOP_C instead of reaching it in minutes.
+# A reboot turns it back on, so it is set again every minute; delete this line to have turbo back.
+NO_TURBO=/sys/devices/system/cpu/intel_pstate/no_turbo
+
+[ -w "$NO_TURBO" ] && [ "$(cat "$NO_TURBO")" != 1 ] && echo 1 > "$NO_TURBO" && logger -t node-temp "turbo off"
 
 for i in 1 2 3 4; do
     c=$(( $(cat "$SENSOR") / 1000 ))
