@@ -80,6 +80,8 @@ class HttpServer(
     private val onWatch: (watch: String) -> Unit,
     /** The aquarium, its jobs and its log, as JSON; on the connection's thread. */
     private val tank: () -> String,
+    /** The notes a spoken question [q] is answered from, as JSON; on the connection's thread, and online. */
+    private val lookup: (q: String) -> String,
     private val onTank: (form: Map<String, String>) -> Unit,
     private val onTankDone: (job: String) -> Unit,
     /** The newest picture of the tank as a JPEG, or null if there is none yet; on the connection's thread. */
@@ -197,6 +199,9 @@ class HttpServer(
                         onWatch(form["watch"].orEmpty())
                     }
                     Route.Tank -> send(out, 200, "application/json", tank().toByteArray())
+                    Route.Lookup -> parseForm(head.path.substringAfter('?', ""))["q"]?.trim()?.take(MAX_QUESTION)
+                        ?.takeIf { it.isNotEmpty() }?.let { send(out, 200, "application/json", lookup(it).toByteArray()) }
+                        ?: notFound(out)
                     Route.TankPhoto -> tankPhoto()?.let { send(out, 200, "image/jpeg", it) } ?: notFound(out)
                     Route.TankDescribe -> readBody(head, input, out)?.let {
                         respond(out, 204)
@@ -367,6 +372,7 @@ class HttpServer(
         data object Activity : Route
         data object Watch : Route
         data object Tank : Route
+        data object Lookup : Route
         data object TankSetUp : Route
         data object TankDone : Route
         data object TankPhoto : Route
@@ -392,6 +398,8 @@ class HttpServer(
         const val PORT = 8081
 
         private const val REQUEST_TIMEOUT_MS = 5_000
+        /** A spoken question is a sentence: anything longer is not one. */
+        private const val MAX_QUESTION = 300
         private const val OUT_BUFFER_BYTES = 64 * 1024
         private const val MAX_LINE = 8 * 1024
         private const val MAX_HEADERS = 100
@@ -443,6 +451,7 @@ class HttpServer(
                 method == "GET" && rest == "activity" -> Route.Activity
                 method == "POST" && rest == "activity" -> Route.Watch
                 method == "GET" && rest == "tank" -> Route.Tank
+                method == "GET" && rest == "lookup" -> Route.Lookup
                 method == "POST" && rest == "tank" -> Route.TankSetUp
                 method == "POST" && rest == "tank/done" -> Route.TankDone
                 method == "GET" && rest == "tank/photo" -> Route.TankPhoto

@@ -39,6 +39,10 @@ object Lookup {
     fun newsNotes(question: String): String? =
         headlines(newsTopic(question))?.joinToString(". ")?.take(MAX_CHARS)
 
+    /** The notes a spoken question is answered from: the news for now, else Wikipedia, else the news; null if none. */
+    fun notesFor(question: String): String? =
+        if (wantsNews(question)) newsNotes(question) else notes(question) ?: newsNotes(question)
+
     /** Whether [question] is about what is happening now: one for the news, not an encyclopaedia. */
     fun wantsNews(question: String): Boolean = question.lowercase().split(NOT_A_WORD).any { it in NOW }
 

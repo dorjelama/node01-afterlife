@@ -1489,7 +1489,7 @@ class NodeActivity : Activity() {
                     val q = (if (leans) model.standalone(text) else null) ?: text
                     search = q
                     // Only the search goes online: the answer is written here, on the phone.
-                    notes = if (Lookup.wantsNews(q)) Lookup.newsNotes(q) else Lookup.notes(q) ?: Lookup.newsNotes(q)
+                    notes = Lookup.notesFor(q)
                     notes?.let { model.answer(text, it, leans) }
                 }
             }
@@ -2093,6 +2093,8 @@ class NodeActivity : Activity() {
             activity = ::activityJson,
             onWatch = { watch -> mainExecutor.execute { if (server === http) onWatch(watch) } },
             tank = ::tankJson,
+            // For the search test set (server/search-eval): what a spoken question would be answered from.
+            lookup = { q -> JSONObject().put("notes", Lookup.notesFor(q) ?: JSONObject.NULL).toString() },
             onTank = { form -> mainExecutor.execute { if (server === http) onTankSetUp(form) } },
             onTankDone = { job ->
                 mainExecutor.execute {

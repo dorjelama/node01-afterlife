@@ -1,0 +1,30 @@
+{"q": "where is Kathmandu", "kind": "fact", "expect": ["nepal"]}
+{"q": "what is the capital of Australia", "kind": "fact", "expect": ["canberra"]}
+{"q": "who wrote Harry Potter", "kind": "fact", "expect": ["rowling"]}
+{"q": "how tall is Mount Everest", "kind": "fact", "expect": ["8,?84[89]|29,?0[0-3]\\d"]}
+{"q": "when was J. K. Rowling born", "kind": "fact", "expect": ["1965"]}
+{"q": "how far is the moon from the earth", "kind": "fact", "expect": ["384,?[0-4]\\d\\d|238,?[89]\\d\\d|385,?000"]}
+{"q": "who invented the telephone", "kind": "fact", "expect": ["bell"]}
+{"q": "who painted the Mona Lisa", "kind": "fact", "expect": ["leonardo|da vinci"]}
+{"q": "when did World War II end", "kind": "fact", "expect": ["1945"]}
+{"q": "what is the chemical symbol for gold", "kind": "fact", "expect": ["\\bau\\b"]}
+{"q": "when was the Eiffel Tower built", "kind": "fact", "expect": ["188[79]"]}
+{"q": "how many bones are in the adult human body", "kind": "fact", "expect": ["\\b206\\b"]}
+{"q": "what is the largest ocean", "kind": "fact", "expect": ["pacific"]}
+{"q": "who was the first person to walk on the moon", "kind": "fact", "expect": ["armstrong"]}
+{"q": "what currency does Nepal use", "kind": "fact", "expect": ["rupee"]}
+{"q": "what is the tallest animal", "kind": "fact", "expect": ["giraffe"]}
+{"q": "what causes cloudy aquarium water a few days after a water change", "kind": "fish", "expect": ["bacteri"]}
+{"q": "water is cloudy from 2 days.", "kind": "fish", "expect": ["bacteri"]}
+{"q": "how do I get rid of pest snails in an aquarium", "kind": "fish", "expect": ["overfeed|trap|lettuce|cucumber|assassin|loach|remov"]}
+{"q": "we have snail issue in this tank", "kind": "fish", "expect": ["overfeed|trap|lettuce|cucumber|assassin|loach|remov"]}
+{"q": "what does the nitrogen cycle do in a fish tank", "kind": "fish", "expect": ["nitrite", "nitrate"]}
+{"q": "what is new tank syndrome", "kind": "fish", "expect": ["ammonia"]}
+{"q": "why are my cryptocoryne leaves melting", "kind": "fish", "expect": ["transplant|moving|moved|replant|new (tank|environment)|chang"]}
+{"q": "what temperature do neon tetras need", "kind": "fish", "expect": ["\\b2[0-8] ?(°|degrees|c\\b)|\\b[67]\\d ?(°|degrees|f\\b)"]}
+{"q": "How to find out corydoras egg in this aquarium", "kind": "fish", "expect": ["glass|leaf|leaves|plant"]}
+{"q": "what to expect from breeding red cherry shrimp", "kind": "fish", "expect": ["berried|eggs|saddle|shrimplet|babies|baby"]}
+{"q": "how long should the light be on in a planted aquarium", "kind": "fish", "expect": ["\\b([6-9]|1[0-2])\\b.{0,20}hours?"]}
+{"q": "how often should I feed aquarium fish", "kind": "fish", "expect": ["once|twice|1-2|one to two|two times"]}
+{"q": "when is Barcelona's next match", "kind": "now", "expect": ["barcelona", "\\bvs?\\b|versus|against|\\b\\d{1,2}(st|nd|rd|th)?\\b"]}
+{"q": "What is the latest news about Nepal?", "kind": "now", "expect": ["nepal"]}
