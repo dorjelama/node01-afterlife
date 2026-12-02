@@ -45,7 +45,8 @@ def answer(system, user, tokens):
     body = json.dumps({"model": MODEL, "stream": False, "keep_alive": -1,
                        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
                        "options": {"temperature": 0, "top_k": 1, "seed": 0, "num_predict": tokens}}).encode()
-    for attempt in (1, 2):
+    # Up to six tries: node-temp.sh stops Ollama at 95 C and starts it again below 70, which takes minutes.
+    for attempt in range(6):
         try:
             r = json.load(urllib.request.urlopen(urllib.request.Request(chat.OLLAMA, body, {"Content-Type": "application/json"}),
                                                  timeout=600))
@@ -59,9 +60,12 @@ def answer(system, user, tokens):
 def chat_pipeline(q, before=None):
     t = time.time()
     history = [{"role": "user", "content": before}] if before else []
-    query = q if PLAIN else chat.search_query(q, history, chat.route(q, bool(before and chat.route(before)[1]))[1])
+    aqua = chat.route(q, bool(before and chat.route(before)[1]))[1]
+    query = q if PLAIN else chat.search_query(q, history, aqua)
     print(f"      search: {query!r}", flush=True)
     results = chat.read_pages(chat.search(query), query)
+    if hasattr(chat, "with_house"):  # from step 6: the notes first, for the tank's questions
+        results = chat.with_house(results, query, aqua)
     given = chat.results_block(q, results)
     searched = time.time() - t
     t = time.time()

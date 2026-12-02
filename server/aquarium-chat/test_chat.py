@@ -107,6 +107,31 @@ class Search(unittest.TestCase):
         self.assertIn("[1] Neon tetra care (example.org)\n22-26 C.", block)
 
 
+class House(unittest.TestCase):
+    def test_notes_are_passages_with_their_headings(self):
+        ps = chat.house_passages()
+        self.assertTrue(ps)
+        self.assertTrue(all(len(p) <= chat.PASSAGE_CHARS + 60 for p in ps))
+        self.assertFalse(any("NODE read these" in p for p in ps), "the file's own preface is not a note")
+        self.assertTrue(any(p.startswith("Corydoras: ") for p in ps))
+
+    def test_the_notes_answer_first(self):
+        found = chat.house_result("how to find corydoras eggs in aquarium")
+        self.assertIn("glass", found["page"])
+        self.assertIsNone(chat.house_result("capital of australia"))
+        self.assertEqual("your notes", chat.with_house([{"host": "w"}], "pest snails aquarium", True)[0]["host"])
+        self.assertEqual([{"host": "w"}], chat.with_house([{"host": "w"}], "pest snails aquarium", False))
+
+    def test_notes_cover_a_question_or_not(self):
+        self.assertTrue(chat.covers("aquarium corydoras eggs", "Corydoras lay their sticky eggs on the glass."))
+        self.assertFalse(chat.covers("corydoras price in kathmandu", "Corydoras lay their sticky eggs on the glass."))
+        self.assertIsNone(chat.house_result("neon tetra temperature"), "shares only 'temperature': no help")
+        self.assertIn("bacterial bloom", chat.house_result("aquarium water cloudy after 2 days")["page"][:400], "best first")
+        self.assertFalse(chat.covers("aquarium", "anything"), "no words of its own: never covered")
+        self.assertEqual(["breed", "breed", "feed", "feed", "egg", "class", "fed"],
+                         chat.terms("breeding breeds feeding feed eggs classes fed"), "a stem keeps three letters")
+
+
 class DataAnswers(unittest.TestCase):
     def test_jobs(self):
         a = chat.data_answer("When did I last change the water?", TANK, [], NOW)

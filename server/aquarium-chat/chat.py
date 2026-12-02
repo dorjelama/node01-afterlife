@@ -46,6 +46,7 @@ PASSAGE_CHARS = 450
 PASSAGES_PER_PAGE = 3
 # What NODE reads aloud from: its model answers in a sentence, and reads about 15 words a second first.
 SPOKEN_CHARS = 600
+HOUSE_CHARS = 900
 PAGE_TIMEOUT = 6
 PAGE_BYTES = 600_000
 
@@ -58,6 +59,8 @@ PID_FILE = os.path.join(HOME, "pid")
 NODE_CONFIG = os.path.expanduser("~/.config/node-collect")
 DAYS = os.path.expanduser("~/node-data/training/days.csv")
 PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chat.html")
+# Fishkeeping notes kept beside the chat, read before the web for the tank's questions, as the care sheet is.
+NOTES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fishkeeping.md")
 
 MAX_TEXT = 2000
 CHAT_ID = re.compile(r"[0-9a-f]{12}")
@@ -200,7 +203,7 @@ WHAT YOU KNOW ABOUT THE OWNER (from earlier chats)
 
 Now: {now}"""
 
-RESULTS = """I searched the web for this just now. The results, with text from the top pages:
+RESULTS = """I looked this up just now. What I found, with text from the top pages:
 
 {lines}
 
@@ -314,7 +317,7 @@ their them there these they this to was we what when where which who why will wi
 def terms(text):
     """The words of [text] that say what it is about, their endings cut so "breeding" finds "breed"."""
     # shortcut: a crude stemmer ("breeding", "breeds" -> "breed"); a real one if questions miss on word forms.
-    return [re.sub(r"(ing|ed|es|s)$", "", w) if len(w) > 4 else w
+    return [re.sub(r"^(.{3,}?)(ing|ed|es|s)$", r"\1", w)
             for w in re.findall(r"[a-z0-9]+", text.lower()) if w not in STOP_WORDS]
 
 
@@ -367,13 +370,61 @@ def read_pages(results, query, budget=PASSAGES_CHARS):
     return best_passages(query, top + results[READ_PAGES:], budget)
 
 
+def house_passages():
+    """The fishkeeping notes' and the care sheet's paragraphs as passages, each led by its heading."""
+    out = []
+    for path, heading in ((NOTES, None), (SHEET, "Care sheet")):
+        for block in re.split(r"\n\s*\n", read_text(path)):
+            block = " ".join(block.split())
+            if block.startswith("#"):
+                heading = block.lstrip("# ") if block.startswith("## ") else None
+            elif block and heading:
+                out += [f"{heading}: {p}" for p in passages([block])]
+    return out
+
+
+def house_result(query, budget=HOUSE_CHARS):
+    """
+    What the notes and the care sheet say about [query], best first, as a result to put before the web's; None when
+    their best passage does not cover the question, as a passage that only shares a word would mislead.
+    """
+    ps = house_passages()
+    # Its heading counts twice: a passage under "Feeding" is about feeding more than one that only mentions it.
+    scores = bm25(query, [p.split(": ", 1)[0] + " " + p for p in ps])
+    ranked = [p for score, p in sorted(zip(scores, ps), key=lambda x: -x[0]) if score > 0]
+    if not ranked or not covers(query, ranked[0]):
+        return None
+    picked, used = [], 0
+    for p in ranked:
+        if used + len(p) <= budget:
+            picked.append(p)
+            used += len(p)
+    return {"title": "Your fishkeeping notes and care sheet", "url": "", "host": "your notes", "content": "",
+            "page": " … ".join(picked)}
+
+
+def with_house(results, query, aqua, budget=HOUSE_CHARS):
+    """[results], with what the notes say first for a question about the tank they cover."""
+    house = house_result(query, budget) if aqua else None
+    return ([house] if house else []) + results
+
+
+def covers(query, text):
+    """Whether [text] has at least half of [query]'s own words: it is about the question, not only near it."""
+    wanted = set(terms(query)) - {"aquarium", "tank", "fish"}
+    return bool(wanted) and len(wanted & set(terms(text))) >= 0.5 * len(wanted)
+
+
 def spoken_notes(question):
     """
-    For NODE on the phone: what the web says about a spoken [question], searched and read as the chat does it, in
-    [SPOKEN_CHARS]; "" when nothing was found. The phone answers from these, or from its own lookup without them.
+    For NODE on the phone: what the notes, else the web, say about a spoken [question], searched and read as the chat
+    does it, in [SPOKEN_CHARS]; "" when nothing was found. The web is skipped when the notes cover the question:
+    sooner, for a question asked aloud. The phone answers from these, or from its own lookup without them.
     """
-    query = search_query(question, [], route(question)[1])
-    return {"query": query, "notes": notes_text(read_pages(search(query), query, SPOKEN_CHARS))}
+    aqua = route(question)[1]
+    query = search_query(question, [], aqua)
+    house = with_house([], query, aqua, SPOKEN_CHARS)
+    return {"query": query, "notes": notes_text(house or read_pages(search(query), query, SPOKEN_CHARS))}
 
 
 def notes_text(results):
@@ -801,6 +852,7 @@ def answer(chat_id, text, tier, want_search, send, again=False, chosen=None):
             tier = 1
     thought = []
     results = []
+    query = text
     if searching:
         send("status", "Searching the web…")
         query = search_query(text, chat["messages"], aqua)
@@ -812,8 +864,11 @@ def answer(chat_id, text, tier, want_search, send, again=False, chosen=None):
             results = read_pages(results, query)
         else:
             send("status", "The web search found nothing, or is not running; answering without it.")
+    web = bool(results)
+    if aqua and not look and reply is None:
+        results = with_house(results, query, aqua)
     model = chosen["name"] if chosen else {0: None, 1: QUICK, 2: DEEP, 3: VISION}[tier]
-    send("tier", {"tier": tier, "name": TIER_NAMES[tier], "model": model, "aqua": aqua, "search": bool(results)})
+    send("tier", {"tier": tier, "name": TIER_NAMES[tier], "model": model, "aqua": aqua, "search": web})
     if reply is not None:
         send("token", reply)
     else:
