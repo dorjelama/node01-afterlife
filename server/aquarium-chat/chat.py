@@ -269,20 +269,26 @@ def public(host):
 
 
 def read_page(result):
-    """[result] with the readable text of its page added, if it can be had in a few seconds; as it was otherwise."""
+    """[result] with its page's passages added, read at most once a day; as it was if it cannot be read."""
+    passages_ = cached(("page", result["url"]), DAY_S, lambda: fetch_passages(result))
+    return dict(result, passages=passages_) if passages_ else result
+
+
+def fetch_passages(result):
+    """The passages of [result]'s page, if it can be had in a few seconds; None otherwise."""
     url = result["url"]
     host = urllib.parse.urlparse(url).hostname or ""
     if not public(host):
-        return result
+        return None
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (home chat)", "Accept": "text/html"})
         with urllib.request.urlopen(req, timeout=PAGE_TIMEOUT) as r:
             if "html" not in (r.headers.get("Content-Type") or ""):
-                return result
+                return None
             html = r.read(PAGE_BYTES).decode(r.headers.get_content_charset() or "utf-8", "replace")
     except Exception:
-        return result
-    return dict(result, passages=passages(page_parts(html)))
+        return None
+    return passages(page_parts(html))
 
 
 def passages(parts):
@@ -382,25 +388,63 @@ def phone_key():
 
 
 NEWS_WORDS = re.compile(r"\b(news|latest|headlines?|happening)\b", re.I)
+# shortcut: hand-kept lists; add a site to either as answers show it helps or hurts.
+# Sites whose pages say little to a reader of text (videos, posts behind a login): their snippets crowd out pages.
+SKIP_HOSTS = ("youtube.com", "youtu.be", "tiktok.com", "facebook.com", "instagram.com", "pinterest.com", "x.com",
+              "twitter.com", "quora.com")
+# Sites that are usually right, put first: reference, news agencies, and fishkeeping sites that keep fish well.
+TRUSTED_HOSTS = ("wikipedia.org", "britannica.com", "nasa.gov", "who.int", "reuters.com", "apnews.com", "bbc.com",
+                 "bbc.co.uk", "kathmandupost.com", "aquariumcoop.com", "fishlore.com", "seriouslyfish.com",
+                 "tfhmagazine.com", "aqueon.com", "fishkeepingworld.com", "thesprucepets.com", "petmd.com")
+DAY_S = 24 * 3600
+NEWS_S = 3600
+_cache, _cache_lock = {}, threading.Lock()
+CACHE_ITEMS = 300
+
+
+def cached(key, seconds, make):
+    """make(), or what it gave for [key] in the last [seconds]; kept only when it found something (not None or [])."""
+    now = time.time()
+    with _cache_lock:
+        at, value = _cache.get(key, (0, None))
+    if now - at < seconds:
+        return value
+    value = make()
+    if value:
+        with _cache_lock:
+            _cache[key] = (now, value)
+            if len(_cache) > CACHE_ITEMS:
+                del _cache[min(_cache, key=lambda k: _cache[k][0])]
+    return value
+
+
+def on(host, sites):
+    return any(host == s or host.endswith("." + s) for s in sites)
 
 
 def search_params(query):
     """SearXNG's query for [query]: its news search for news, which finds articles rather than news websites."""
-    params = {"q": query, "format": "json", "safesearch": 1}
+    # In English: in the server's own locale the snippets start with Nepali dates.
+    params = {"q": query, "format": "json", "safesearch": 1, "language": "en"}
     if NEWS_WORDS.search(query):
-        params["categories"] = "news"
+        params.update(categories="news", time_range="week")
     return params
 
 
 def search(query):
-    """The top results for [query] from SearXNG on this server: title, url, host and snippet; [] if it fails."""
-    url = SEARXNG + "?" + urllib.parse.urlencode(search_params(query))
-    try:
-        with urllib.request.urlopen(url, timeout=20) as r:
-            found = json.load(r).get("results", [])
-    except Exception:
-        return []
-    return pick_results(found)
+    """
+    The top results for [query] from SearXNG on this server: title, url, host and snippet; [] if it fails. The same
+    search again within a day, or an hour for news, is answered from memory.
+    """
+    params = search_params(query)
+
+    def fetch():
+        try:
+            with urllib.request.urlopen(SEARXNG + "?" + urllib.parse.urlencode(params), timeout=20) as r:
+                return pick_results(json.load(r).get("results", []))
+        except Exception:
+            return []
+    return cached(("search", query.strip().lower()), NEWS_S if "categories" in params else DAY_S, fetch)
 
 
 REWRITE = """Turn the owner's last message into one web search query: the few words a person would type into a
@@ -442,11 +486,15 @@ def clean_query(raw, text):
 
 
 def pick_results(found):
-    """The first [SEARCH_RESULTS] usable results: an http(s) link and a title; snippets cut short."""
+    """
+    The first [SEARCH_RESULTS] usable results, the trusted sites' first: an http(s) link and a title, not a video or
+    a social site; snippets cut short.
+    """
     out = []
-    for f in found:
+    host = lambda f: urllib.parse.urlparse(f.get("url", "")).netloc.lower()
+    for f in sorted(found, key=lambda f: not on(host(f), TRUSTED_HOSTS)):
         link = f.get("url", "")
-        if not link.startswith(("http://", "https://")) or not f.get("title"):
+        if not link.startswith(("http://", "https://")) or not f.get("title") or on(host(f), SKIP_HOSTS):
             continue
         out.append({"title": f["title"][:120], "url": link, "host": urllib.parse.urlparse(link).netloc,
                     "content": re.sub(r"\s+", " ", f.get("content") or "")[:300]})

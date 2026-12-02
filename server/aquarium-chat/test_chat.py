@@ -1,4 +1,5 @@
 """The parts of chat.py that decide things, without a model or a phone: python3 -m unittest test_chat"""
+import time
 import unittest
 
 import chat
@@ -49,6 +50,30 @@ class Search(unittest.TestCase):
     def test_news_asks_for_articles(self):
         self.assertEqual("news", chat.search_params("What is the latest news about Nepal?").get("categories"))
         self.assertNotIn("categories", chat.search_params("ideal temperature for neon tetras"))
+        self.assertEqual("week", chat.search_params("latest news about Nepal").get("time_range"), "news is this week's")
+        self.assertNotIn("time_range", chat.search_params("ideal temperature for neon tetras"))
+        self.assertEqual("en", chat.search_params("x")["language"])
+
+    def test_trusted_sites_first_videos_never(self):
+        found = [{"title": "Video", "url": "https://www.youtube.com/watch?v=1", "content": "x"},
+                 {"title": "Blog", "url": "https://blog.example.com/neon", "content": "x"},
+                 {"title": "Wiki", "url": "https://en.wikipedia.org/wiki/Neon_tetra", "content": "x"},
+                 {"title": "Look-alike", "url": "https://notwikipedia.org/neon", "content": "x"}]
+        self.assertEqual(["Wiki", "Blog", "Look-alike"], [r["title"] for r in chat.pick_results(found)])
+
+    def test_cache_keeps_finds_for_a_while(self):
+        calls = []
+        make = lambda: calls.append(1) or ["found"]
+        key = ("test", time.time())
+        self.assertEqual(["found"], chat.cached(key, 60, make))
+        self.assertEqual(["found"], chat.cached(key, 60, make))
+        self.assertEqual(1, len(calls), "the second from memory")
+        chat.cached(key, 0, make)
+        self.assertEqual(2, len(calls), "too old: made again")
+        nothing = ("test-empty", time.time())
+        chat.cached(nothing, 60, lambda: calls.append(1) or [])
+        chat.cached(nothing, 60, lambda: calls.append(1) or [])
+        self.assertEqual(4, len(calls), "nothing found is not kept")
 
     def test_the_rewritten_query_is_cleaned(self):
         self.assertEqual("aquarium cloudy water cause", chat.clean_query('Query: "aquarium cloudy water cause".\nok', "x"))
