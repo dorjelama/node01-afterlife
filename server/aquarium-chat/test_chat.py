@@ -258,6 +258,15 @@ class Feedback(unittest.TestCase):
         self.assertNotIn("feedback", c["messages"][1], "taken back")
         self.assertFalse(chat.feedback(c, 1, True), "no second answer")
 
+    def test_node_told_it_was_wrong(self):
+        chat._spoken["how tall is everest"] = {"query": "mount everest height", "hosts": ["bad.com"]}
+        chat.heard_wrong("how tall is everest", "Nine kilometres.")
+        chat.heard_wrong("something never searched", "Yes.")
+        first, second = [json.loads(x) for x in open(chat.FEEDBACK, encoding="utf-8").read().splitlines()]
+        self.assertEqual((False, "phone", "mount everest height", ["bad.com"], "Nine kilometres."),
+                         (first["good"], first["chat"], first["query"], first["hosts"], first["answer"]))
+        self.assertEqual([], second["hosts"])
+
     def test_thats_wrong(self):
         for said in ("That's wrong", "thats wrong, they lay eggs on the glass", "No, that's not right", "incorrect"):
             self.assertTrue(chat.WRONG.search(said), said)
@@ -268,6 +277,10 @@ class Feedback(unittest.TestCase):
         line = lambda good, *hosts: json.dumps({"good": good, "hosts": list(hosts)})
         lines = [line(False, "bad.com", "ok.com"), line(False, "bad.com"), line(True, "ok.com"), line(None, "x.com"), "junk"]
         self.assertEqual({"bad.com"}, chat.doubted_hosts(lines))
+        vote = lambda n, good: json.dumps({"chat": "c", "n": n, "good": good, "hosts": ["bad.com"]})
+        self.assertEqual({"bad.com"}, chat.doubted_hosts([vote(0, False), vote(1, False)]))
+        self.assertEqual(set(), chat.doubted_hosts([vote(0, False), vote(1, False), vote(1, None)]), "taken back")
+        self.assertEqual(set(), chat.doubted_hosts([vote(0, False), vote(1, False), vote(1, True)]), "changed to up")
         with open(chat.FEEDBACK, "w", encoding="utf-8") as f:
             f.write("\n".join(lines))
         found = [{"title": t, "url": f"https://{t}/p", "content": ""} for t in ("bad.com", "ok.com")]

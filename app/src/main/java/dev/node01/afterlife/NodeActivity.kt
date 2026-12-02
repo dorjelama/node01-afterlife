@@ -239,6 +239,10 @@ class NodeActivity : Activity() {
     /** The last finger down or up on the screen, to tell a tap's jolt from a knock on the desk. */
     private var touchAtMs = NEVER
     private var petAtMs = NEVER
+
+    /** NODE's last answer to a question, as (question, answer), for "that's wrong"; and when it was said. */
+    private var answered: Pair<String, String>? = null
+    private var answeredAtMs = NEVER
     private var undimUntilMs = 0L
     private var tappedUrl = ""
     private var shownNote: Inbox.Note? = null
@@ -1389,6 +1393,7 @@ class NodeActivity : Activity() {
             usageResetsInMs = usage?.resetsAtMs?.minus(wall)?.takeIf { it > 0 },
             stopwatchMs = prefs.getLong(KEY_STOPWATCH, 0L).takeIf { it > 0 }?.let { wall - it }?.takeIf { it >= 0 },
             tank = tank,
+            answered = answered != null && now - answeredAtMs < WRONG_WITHIN_MS,
         )
         if (said.size == 1 && command == Command.TankStatus && lang == Lang.EN && model != null && !thinking) {
             return tankStatus(text, model, facts)
@@ -1428,6 +1433,14 @@ class NodeActivity : Activity() {
                 Command.Thanks -> {
                     petAtMs = now
                     face.play(Act.LOVE)
+                }
+                Command.Wrong -> if (facts.answered) {
+                    val (question, said) = answered!!
+                    answered = null
+                    face.play(Act.HMM)
+                    thread(name = "node-wrong", isDaemon = true) {
+                        Log.d(TAG, "wrong: told the server " + if (Lookup.wrong(chatServer, question, said)) "ok" else "nothing")
+                    }
                 }
                 is Command.Greet -> face.play(
                     when (c.kind) {
@@ -1489,7 +1502,7 @@ class NodeActivity : Activity() {
                     val q = (if (leans) model.standalone(text) else null) ?: text
                     search = q
                     // Only the search goes online: the answer is written here, on the phone.
-                    notes = Lookup.notesFor(q, searchServer)
+                    notes = Lookup.notesFor(q, chatServer + "search?q=")
                     notes?.let { model.answer(text, it, leans) }
                 }
             }
@@ -1511,6 +1524,7 @@ class NodeActivity : Activity() {
                 else -> "$asked -> $outcome"
             }
             getExternalFilesDir(null)?.let { AskedLog.add(it, LocalDateTime.now(), "\"$text\" -> $made (${tookMs / 100 / 10.0} s)") }
+            val question = search
             mainExecutor.execute {
                 thinking = false
                 if (isDestroyed) return@execute
@@ -1518,6 +1532,10 @@ class NodeActivity : Activity() {
                 // Small talk the model had nothing for: "didn't catch that", as before.
                 if (!asks && reply == null) return@execute answer(text, rephrased = true)
                 if (reply != null) face.play(Act.NOD)
+                if (reply != null && question != null) {
+                    answered = question to reply
+                    answeredAtMs = SystemClock.elapsedRealtime()
+                }
                 say(reply ?: Assistant.NOT_FOUND, Lang.EN, speak = true)
                 reevaluate()
             }
@@ -2067,8 +2085,8 @@ class NodeActivity : Activity() {
     }
 
     /** Independent of the camera: a busy port must not blind the face. */
-    /** DJSERVER's web search, the chat's (server/aquarium-chat), asked with this phone's own LAN key. */
-    private val searchServer get() = "${Rephraser.SERVER.substringBeforeLast(':')}:8090/$urlKey/api/search?q="
+    /** DJSERVER's chat (server/aquarium-chat), for its web search and "that's wrong", asked with this phone's own LAN key. */
+    private val chatServer get() = "${Rephraser.SERVER.substringBeforeLast(':')}:8090/$urlKey/api/"
 
     private fun startServer() {
         if (server != null) return
@@ -2097,7 +2115,7 @@ class NodeActivity : Activity() {
             onWatch = { watch -> mainExecutor.execute { if (server === http) onWatch(watch) } },
             tank = ::tankJson,
             // For the search test set (server/search-eval): what a spoken question would be answered from.
-            lookup = { q -> JSONObject().put("notes", Lookup.notesFor(q, searchServer) ?: JSONObject.NULL).toString() },
+            lookup = { q -> JSONObject().put("notes", Lookup.notesFor(q, chatServer + "search?q=") ?: JSONObject.NULL).toString() },
             onTank = { form -> mainExecutor.execute { if (server === http) onTankSetUp(form) } },
             onTankDone = { job ->
                 mainExecutor.execute {
@@ -2471,6 +2489,9 @@ class NodeActivity : Activity() {
         const val URL_KEY_LENGTH = 10
 
         const val NEVER = -1_000_000_000L
+
+        /** "That's wrong" is about an answer given at most this long ago. */
+        const val WRONG_WITHIN_MS = 10 * 60_000L
 
         /** Away a while: dim. On an IPS panel the backlight is the whole power cost. */
         const val DOZE_BRIGHTNESS = 0.05f

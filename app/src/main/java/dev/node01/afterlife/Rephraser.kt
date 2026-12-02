@@ -181,7 +181,7 @@ class Rephraser(private val server: String = SERVER, private val model: String =
             "start a stopwatch", "how long", "louder", "quieter", "go to sleep", "wake up", "be quiet", "you can talk", "flip a coin",
             "pick a number between 1 and 10", "help", "sing", "dismiss",
             "i fed the fish", "water change done", "i cleaned the filter", "i trimmed the plants",
-            "i added fertiliser", "how is the tank", "when did i last change the water",
+            "i added fertiliser", "how is the tank", "when did i last change the water", "that's wrong",
         )
 
         /** Said, and what NODE should hear. Each said one must get past the keywords: RephraserTest checks. */
@@ -214,6 +214,8 @@ class Rephraser(private val server: String = SERVER, private val model: String =
             "just gave them some flakes" to "i fed the fish",
             "swapped out some of the tank water" to "water change done",
             "should i be worried about the water" to "how is the tank",
+            // Telling NODE its answer was wrong.
+            "nope that answer is rubbish" to "that's wrong",
         )
 
         // A question is answered "ASK" alone, not repeated: every word the model writes costs half a second here.

@@ -101,6 +101,19 @@ class AssistantTest {
     }
 
     @Test
+    fun thatsWrong() {
+        for (said in listOf("that's wrong", "That is wrong!", "no, that's not right", "you got that wrong", "incorrect", "गलत भयो")) {
+            assertEquals(said, Command.Wrong, parse(said))
+        }
+        // A question about something wrong is a question, and "right" alone is no complaint.
+        assertNotEquals(Command.Wrong, parse("what is wrong with my shrimp"))
+        assertNotEquals(Command.Wrong, parse("turn right"))
+        val now = LocalDateTime.of(2026, 12, 3, 9, 0)
+        assertEquals("Sorry about that. I've noted it.", Assistant.reply(Command.Wrong, Lang.EN, facts(now).copy(answered = true)))
+        assertEquals("I haven't answered anything just now.", Assistant.reply(Command.Wrong, Lang.EN, facts(now)))
+    }
+
+    @Test
     fun answersAHearingCheck() {
         for (said in listOf("test", "testing", "can you hear me", "सुन्छौ")) {
             assertEquals(said, Command.Hello, parse(said))

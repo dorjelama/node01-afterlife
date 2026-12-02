@@ -425,8 +425,25 @@ def spoken_notes(question):
     """
     aqua = route(question)[1]
     query = search_query(question, [], aqua)
-    house = with_house([], query, aqua, SPOKEN_CHARS)
-    return {"query": query, "notes": notes_text(house or read_pages(search(query), query, SPOKEN_CHARS))}
+    found = with_house([], query, aqua, SPOKEN_CHARS) or read_pages(search(query), query, SPOKEN_CHARS)
+    with _spoken_lock:
+        _spoken[question] = {"query": query, "hosts": [r["host"] for r in found if r.get("url")]}
+        while len(_spoken) > 50:
+            del _spoken[next(iter(_spoken))]
+    return {"query": query, "notes": notes_text(found)}
+
+
+# NODE's last spoken searches, so "that's wrong" can say which sites were behind the answer.
+_spoken, _spoken_lock = {}, threading.Lock()
+
+
+def heard_wrong(question, answer):
+    """NODE was told its answer to [question] was wrong: logged as a thumbs down, with the sites it was found on."""
+    with _spoken_lock:
+        found = _spoken.get(question, {})
+    log_feedback({"at": datetime.now().isoformat(timespec="seconds"), "good": False, "chat": "phone",
+                  "n": f"{time.time():.3f}", "q": question, "query": found.get("query"), "hosts": found.get("hosts", []),
+                  "model": "NODE", "answer": answer[:600]})
 
 
 def notes_text(results):
@@ -836,26 +853,36 @@ def feedback(chat, n, good):
     else:
         m["feedback"] = "up" if good else "down"
     question = chat["messages"][i - 1]["content"] if i and chat["messages"][i - 1]["role"] == "user" else ""
-    line = {"at": datetime.now().isoformat(timespec="seconds"), "good": good, "chat": chat["id"], "q": question,
+    line = {"at": datetime.now().isoformat(timespec="seconds"), "good": good, "chat": chat["id"], "n": n, "q": question,
             "query": m.get("query"), "hosts": [x["host"] for x in m.get("sources", []) if x.get("url")],
             "model": m.get("model"), "answer": m["content"][:600]}
-    os.makedirs(HOME, exist_ok=True)
-    with open(FEEDBACK, "a", encoding="utf-8") as f:
-        f.write(json.dumps(line) + "\n")
+    log_feedback(line)
     return True
 
 
+def log_feedback(line):
+    os.makedirs(HOME, exist_ok=True)
+    with open(FEEDBACK, "a", encoding="utf-8") as f:
+        f.write(json.dumps(line) + "\n")
+
+
 def doubted_hosts(lines=None):
-    """Sites the owner has marked wrong at least twice more than right: their results go after the others'."""
+    """
+    Sites the owner has marked wrong at least twice more than right: their results go after the others'. Only an
+    answer's latest vote counts, so a vote changed or taken back is changed or taken back here too.
+    """
     if lines is None:
         lines = read_text(FEEDBACK).splitlines()
     # shortcut: reads the whole log each search; fine for thousands of lines, a running count past that.
-    net = {}
-    for line in lines:
+    latest = {}
+    for i, line in enumerate(lines):
         try:
             f = json.loads(line)
         except ValueError:
             continue
+        latest[(f.get("chat"), f.get("n", f"line {i}"))] = f
+    net = {}
+    for f in latest.values():
         if f.get("good") is None:
             continue
         for h in set(f.get("hosts") or []):
@@ -1040,12 +1067,23 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("too long")
         return json.loads(self.rfile.read(n) or b"{}")
 
+    def phone_route(self):
+        """
+        What NODE asks for with its own key, which this server already has: no second secret on the phone. Only
+        searching and saying an answer was wrong; None for anything else.
+        """
+        pk = phone_key()
+        path = self.path.split("?")[0]
+        for route_ in ("api/search", "api/wrong"):
+            if pk and secrets.compare_digest(path.encode(), f"/{pk}/{route_}".encode()):
+                return route_
+        return None
+
     def do_GET(self):
         rest = self.rest()
-        path = self.path.split("?")[0]
-        # The search NODE asks with its own key, which this server already has: no second secret on the phone.
-        pk = phone_key()
-        if rest == "api/search" or (rest is None and pk and secrets.compare_digest(path.encode(), f"/{pk}/api/search".encode())):
+        if rest is None and self.phone_route() == "api/search":
+            rest = "api/search"
+        if rest == "api/search":
             q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("q", [""])[0].strip()[:300]
             return self.reply(200, json.dumps(spoken_notes(q)).encode()) if q else self.reply(400, b"{}")
         if rest is None:
@@ -1069,6 +1107,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         rest = self.rest()
+        if rest is None and self.phone_route() == "api/wrong":
+            rest = "api/wrong"
         if rest is None:
             return self.reply(404, b"not found\n", "text/plain")
         try:
@@ -1116,6 +1156,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, json.dumps(remember([text], "you") if text else []).encode())
         if rest == "api/memory/edit":
             edit_fact(str(data.get("id", "")), str(data.get("text", "")).strip())
+            return self.reply(200, b"{}")
+        if rest == "api/wrong":
+            q = str(data.get("q", "")).strip()[:300]
+            if not q:
+                return self.reply(400, b"{}")
+            with LOCK:
+                heard_wrong(q, str(data.get("answer", "")))
             return self.reply(200, b"{}")
         if rest == "api/feedback":
             good = data.get("good")

@@ -83,6 +83,9 @@ sealed interface Command {
     data object Wake : Command
     data object Dismiss : Command
     data object Thanks : Command
+
+    /** "That's wrong": NODE's last answer was, and the server's search should know. */
+    data object Wrong : Command
     data object Help : Command
 
     /** "Can you hear me?" -- a quick check that voice works. */
@@ -170,6 +173,8 @@ object Assistant {
         val stopwatchMs: Long? = null,
         /** The aquarium as it was before this command, or null if none has been set up. */
         val tank: Tank? = null,
+        /** Whether NODE answered a question a few minutes ago at most: what "that's wrong" would be about. */
+        val answered: Boolean = false,
     ) {
         val nowMs: Long get() = now.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
     }
@@ -359,6 +364,8 @@ object Assistant {
             greeting == Greeting.FINE || greeting == Greeting.NICE -> Command.Greet(greeting)
             has("dismiss", "clear", "got it", "हटाउ", "ठिक छ", "ठीक छ") ||
                 t == "ok" || t == "okay" || t == "हुन्छ" -> Command.Dismiss
+            // Before thanks, where "not nice" would be one. From the start only: "what is wrong with my shrimp" asks.
+            WRONG.containsMatchIn(t) || has("गलत") || word("galat") -> Command.Wrong
             has("thank", "good job", "well done", "good boy", "nice", "धन्यवाद", "धन्यबाद", "स्याबास",
                 "dhanyabad", "dhanyavad", "dhanyabaad", "dhanyavaad", "syabas", "shyabas") ->
                 Command.Thanks
@@ -889,6 +896,11 @@ object Assistant {
     }
 
     /** Lower case, Devanagari digits as ASCII, digits split from the words they touch, punctuation gone. */
+    /** "That's wrong", "no, that's not right", "you got that wrong", "incorrect". */
+    private val WRONG = Regex(
+        """^(no\s+)?(that'?s|that is|you'?re|you are|it'?s|it is|you got (it|that))?\s*(wrong|incorrect|not (right|true|correct))\b""",
+    )
+
     private fun normalise(s: String): String =
         s.lowercase(Locale.ROOT)
             .map { if (it in '०'..'९') '0' + (it - '०') else it }
@@ -950,6 +962,7 @@ object Assistant {
         Command.Wake -> "I'm awake."
         Command.Dismiss -> if (f.noteDue) "Dismissed." else "There's nothing to dismiss."
         Command.Thanks -> "You're welcome!"
+        Command.Wrong -> if (f.answered) "Sorry about that. I've noted it." else "I haven't answered anything just now."
         Command.Help -> "Ask me the time or the date, set a timer, a focus session or an alarm, " +
             "ask me to remind you at five or every hour, take a note, or ask what Claude is doing " +
             "and how much of your session is left. I can read the news, tell you the weather, do sums, convert units, flip a coin, " +
@@ -1035,6 +1048,7 @@ object Assistant {
         Command.Wake -> "म ब्युँझिएँ।"
         Command.Dismiss -> if (f.noteDue) "हटाएँ।" else "हटाउनुपर्ने केही छैन।"
         Command.Thanks -> "स्वागत छ!"
+        Command.Wrong -> if (f.answered) "माफ गर्नुहोस्, गलत भयो। टिपें।" else "मैले भर्खरै केही जवाफ दिएको छैन।"
         Command.Help -> "मलाई समय, मिति, टाइमर, फोकस, अलार्म, सम्झना, नोट, वा Claude के गर्दैछ भनेर सोध्न सक्नुहुन्छ। " +
             "हिसाब, नाप रूपान्तरण, सिक्का, र ठेगाना पनि भन्छु। सुत्न भन्नुहोस्, वा अंग्रेजीमा बोल्न लगाउनुहोस्। नमस्ते पनि भन्न सक्नुहुन्छ।"
         Command.Address -> f.address?.let { "मेरो ठेगाना: $it" } ?: "म Wi-Fi मा छैन।"

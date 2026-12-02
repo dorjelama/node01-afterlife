@@ -47,6 +47,27 @@ object Lookup {
         server?.let { serverNotes(it, question) }
             ?: if (wantsNews(question)) newsNotes(question) else notes(question) ?: newsNotes(question)
 
+    /**
+     * Tells DJSERVER's chat at [server] (its address up to "wrong") that NODE's [answer] to [question] was wrong:
+     * logged with the sites it was found on, which then count for less. Blocking, and never throws.
+     */
+    fun wrong(server: String, question: String, answer: String): Boolean = runCatching {
+        val connection = (URL(server + "wrong").openConnection() as HttpURLConnection).apply {
+            connectTimeout = TIMEOUT_MS
+            readTimeout = TIMEOUT_MS
+            requestMethod = "POST"
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json")
+        }
+        try {
+            val body = JSONObject().put("q", question).put("answer", answer).toString()
+            connection.outputStream.use { it.write(body.toByteArray()) }
+            connection.responseCode == 200
+        } finally {
+            connection.disconnect()
+        }
+    }.getOrDefault(false)
+
     /** What DJSERVER's search found for [question]; [server] is its address up to the question. Null if nothing. */
     fun serverNotes(server: String, question: String): String? = runCatching {
         val json = JSONObject(get(server + URLEncoder.encode(question, "UTF-8"), SERVER_TIMEOUT_MS) ?: return null)
