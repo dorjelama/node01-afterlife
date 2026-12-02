@@ -10,7 +10,7 @@ Scores, per question and in all:
   right    the answer matches every expected pattern
   time     search and reading, then the model
 """
-import json, os, re, sys, time, urllib.parse, urllib.request
+import inspect, json, os, re, sys, time, urllib.parse, urllib.request
 
 # CHAT_APP: a copy of the chat to test before it goes live.
 sys.path.insert(0, os.path.expanduser(os.environ.get("CHAT_APP", "~/aquarium-chat-app")))
@@ -63,7 +63,10 @@ def chat_pipeline(q, before=None):
     aqua = chat.route(q, bool(before and chat.route(before)[1]))[1]
     query = q if PLAIN else chat.search_query(q, history, aqua)
     print(f"      search: {query!r}", flush=True)
-    results = chat.read_pages(chat.search(query), query)
+    found = chat.search(query)
+    # Before step 3 the chat read pages without the search: any version of it can be measured.
+    two = len(inspect.signature(chat.read_pages).parameters) > 1
+    results = chat.read_pages(found, query) if two else chat.read_pages(found)
     if hasattr(chat, "with_house"):  # from step 6: the notes first, for the tank's questions
         results = chat.with_house(results, query, aqua)
     given = chat.results_block(q, results)

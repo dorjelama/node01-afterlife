@@ -30,5 +30,5 @@
 {"q": "What is the latest news about Nepal?", "kind": "now", "expect": ["nepal"]}
 {"q": "when was she born", "kind": "follow", "before": "who wrote Harry Potter", "expect": ["1965"]}
 {"q": "how do they breed", "kind": "follow", "before": "tell me about corydoras catfish", "expect": ["egg"]}
-{"q": "how tall is it", "kind": "follow", "before": "what is the highest mountain in the world", "expect": ["8,?84[89]|29,?0[0-3]\d"]}
+{"q": "how tall is it", "kind": "follow", "before": "what is the highest mountain in the world", "expect": ["8,?84[89]|29,?0[0-3]\\d"]}
 {"q": "what do they eat", "kind": "follow", "before": "I have 3 kuhli loaches in my tank", "expect": ["worm|pellet|sinking|bloodworm|tubifex|daphnia|brine"]}
