@@ -151,6 +151,7 @@
   .turn.bot:hover .actions, .turn.bot:last-child .actions, .actions:focus-within { opacity: 1; }
   @media (hover: none) { .actions { opacity: 1; } }
   .actions .iconbtn { width: 34px; height: 34px; }
+  .actions .iconbtn[aria-pressed="true"] { color: var(--accent); }
   .memory-note { display: inline-flex; align-items: center; gap: 6px; margin-top: 6px; font-size: 13px; color: var(--dim); }
   .memory-note button { color: var(--accent); font-size: 13px; padding: 2px 4px; }
 
@@ -236,6 +237,8 @@
   <symbol id="i-pencil" viewBox="0 0 24 24"><path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></symbol>
   <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></symbol>
   <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+  <symbol id="i-thumb-up" viewBox="0 0 24 24"><path d="M7 10v12"/><path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z"/></symbol>
+  <symbol id="i-thumb-down" viewBox="0 0 24 24"><path d="M17 14V2"/><path d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22a3.13 3.13 0 0 1-3-3.88Z"/></symbol>
   <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
   <symbol id="i-deeper" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/><path d="M3 21v-5h5"/></symbol>
   <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15 15 0 0 1 0 20 15 15 0 0 1 0-20"/></symbol>
@@ -464,7 +467,10 @@ function inline(s, sources) {
   if (sources && sources.length) {
     h = h.replace(/\[(\d{1,2})\]/g, (m, n) => {
       const src = sources[Number(n) - 1];
-      return src ? `<sup><a href="${esc(src.url)}" target="_blank" rel="noopener noreferrer" title="${esc(src.title)}">${n}</a></sup>` : m;
+      if (!src) return m;
+      // Your notes have no link: the number stays, as the answer's citation.
+      return /^https?:\/\//.test(src.url) ? `<sup><a href="${esc(src.url)}" target="_blank" rel="noopener noreferrer" title="${esc(src.title)}">${n}</a></sup>`
+        : `<sup title="${esc(src.title)}">${n}</sup>`;
     });
   }
   return h;
@@ -559,18 +565,32 @@ function fillMeta(b, tier, model, aqua, srcCount) {
   if (srcCount) { const c = el('span', 'chip'); c.append(icon('globe', true), srcCount + (srcCount === 1 ? ' source' : ' sources')); b.meta.append(c); }
 }
 function fillSources(b, list) {
-  b.sources.replaceChildren(...(list || []).filter((s) => /^https?:\/\//.test(s.url)).map((s, i) => {
-    const a = el('a', 'chip');
-    a.href = s.url;
-    a.target = '_blank';
-    a.rel = 'noopener noreferrer';
+  // Numbered as the model saw them, so [2] in the answer is chip 2; your notes are a chip without a link.
+  b.sources.replaceChildren(...(list || []).map((s, i) => {
+    const linked = /^https?:\/\//.test(s.url);
+    const a = el(linked ? 'a' : 'span', 'chip');
+    if (linked) { a.href = s.url; a.target = '_blank'; a.rel = 'noopener noreferrer'; }
     a.title = s.title;
     a.textContent = (i + 1) + ' · ' + s.host.replace(/^www\./, '');
     return a;
   }));
 }
-function fillActions(b, q, reply, tier, searched) {
+function fillActions(b, q, reply, tier, searched, feedback) {
   b.actions.replaceChildren(iconBtn('copy', 'Copy', () => copyText(reply)));
+  // Thumbs: logged with the question and its sources; sites behind wrong answers sink in later searches.
+  const thumbs = [['up', 'Good answer', true], ['down', 'Wrong or unhelpful answer', false]].map(([dir, label, good]) => {
+    const t = iconBtn('thumb-' + dir, label, async () => {
+      const on = t.getAttribute('aria-pressed') !== 'true';
+      const n = [...log.querySelectorAll('.turn.bot')].indexOf(b.t);
+      const r = await api('api/feedback', { id: chatId, n, good: on ? good : null });
+      if (!r.ok) return toast('Could not save that');
+      for (const x of thumbs) x.setAttribute('aria-pressed', String(on && x === t));
+      if (on) toast(good ? 'Thanks' : 'Noted. Sites behind wrong answers count for less');
+    });
+    t.setAttribute('aria-pressed', String(feedback === dir));
+    return t;
+  });
+  b.actions.append(...thumbs);
   // A retry replaces this answer, like a regenerate, rather than asking the same question again below it.
   if (TIER_UP[tier] != null) b.actions.append(iconBtn('deeper', 'Think harder', () => ask(q, { tier: TIER_UP[tier], search: searched || undefined, replace: b })));
   if (!searched && tier !== 0 && tier !== 3) b.actions.append(iconBtn('globe', 'Search the web', () => ask(q, { tier, search: true, replace: b })));
@@ -846,7 +866,7 @@ async function openChat(id) {
     fillSources(b, m.sources);
     if (m.thinking) b.body.before(thoughtPanel(false, m.thinking).d);
     render(m.content, b.body, m.sources);
-    fillActions(b, q, m.content, m.tier, (m.sources || []).length > 0);
+    fillActions(b, q, m.content, m.tier, (m.sources || []).length > 0, m.feedback);
   }
   scroller.scrollTop = scroller.scrollHeight;
   drawChats();

@@ -54,6 +54,8 @@ HOME = os.path.expanduser("~/aquarium-chat")
 CHATS = os.path.join(HOME, "chats")
 MEMORY = os.path.join(HOME, "memory.json")
 SHEET = os.path.join(HOME, "care-sheet.md")
+# Every thumbs up or down, one JSON line each: the answers to look into, and new questions for search-eval.
+FEEDBACK = os.path.join(HOME, "feedback.jsonl")
 KEY_FILE = os.path.join(HOME, "key")
 PID_FILE = os.path.join(HOME, "pid")
 NODE_CONFIG = os.path.expanduser("~/.config/node-collect")
@@ -538,12 +540,13 @@ def clean_query(raw, text):
 
 def pick_results(found):
     """
-    The first [SEARCH_RESULTS] usable results, the trusted sites' first: an http(s) link and a title, not a video or
-    a social site; snippets cut short.
+    The first [SEARCH_RESULTS] usable results, the trusted sites' first and the doubted last: an http(s) link and a
+    title, not a video or a social site; snippets cut short.
     """
     out = []
     host = lambda f: urllib.parse.urlparse(f.get("url", "")).netloc.lower()
-    for f in sorted(found, key=lambda f: not on(host(f), TRUSTED_HOSTS)):
+    doubted = doubted_hosts()
+    for f in sorted(found, key=lambda f: (not on(host(f), TRUSTED_HOSTS)) + 2 * (host(f) in doubted)):
         link = f.get("url", "")
         if not link.startswith(("http://", "https://")) or not f.get("title") or on(host(f), SKIP_HOSTS):
             continue
@@ -742,7 +745,8 @@ def new_facts(found, known):
 
 def read_text(path):
     try:
-        return open(path, encoding="utf-8").read()
+        with open(path, encoding="utf-8") as f:
+            return f.read()
     except OSError:
         return ""
 
@@ -813,6 +817,52 @@ def list_chats():
 # -- answering -----------------------------------------------------------------------------------------------------
 
 
+WRONG = re.compile(r"^\W*(that'?s|this is|it'?s|you'?re|thats|no,? that'?s)?\s*(wrong|incorrect|not (right|true|correct))\b",
+                   re.I)
+
+
+def feedback(chat, n, good):
+    """
+    The owner's thumbs on [chat]'s [n]th answer: up (True), down (False) or taken back (None). Kept on the answer, and
+    logged with its question, search and sources. Returns whether there was such an answer. Hold [LOCK].
+    """
+    answers = [i for i, m in enumerate(chat["messages"]) if m["role"] == "assistant"]
+    if not 0 <= n < len(answers):
+        return False
+    i = answers[n]
+    m = chat["messages"][i]
+    if good is None:
+        m.pop("feedback", None)
+    else:
+        m["feedback"] = "up" if good else "down"
+    question = chat["messages"][i - 1]["content"] if i and chat["messages"][i - 1]["role"] == "user" else ""
+    line = {"at": datetime.now().isoformat(timespec="seconds"), "good": good, "chat": chat["id"], "q": question,
+            "query": m.get("query"), "hosts": [x["host"] for x in m.get("sources", []) if x.get("url")],
+            "model": m.get("model"), "answer": m["content"][:600]}
+    os.makedirs(HOME, exist_ok=True)
+    with open(FEEDBACK, "a", encoding="utf-8") as f:
+        f.write(json.dumps(line) + "\n")
+    return True
+
+
+def doubted_hosts(lines=None):
+    """Sites the owner has marked wrong at least twice more than right: their results go after the others'."""
+    if lines is None:
+        lines = read_text(FEEDBACK).splitlines()
+    # shortcut: reads the whole log each search; fine for thousands of lines, a running count past that.
+    net = {}
+    for line in lines:
+        try:
+            f = json.loads(line)
+        except ValueError:
+            continue
+        if f.get("good") is None:
+            continue
+        for h in set(f.get("hosts") or []):
+            net[h] = net.get(h, 0) + (1 if f["good"] else -1)
+    return {h for h, n in net.items() if n <= -2}
+
+
 def retry_base(messages, text, again):
     """
     The messages an answer builds on: for a retry of the last question ([again], Think harder or Search the web),
@@ -834,6 +884,9 @@ def answer(chat_id, text, tier, want_search, send, again=False, chosen=None):
         "id": uuid.uuid4().hex[:12], "title": text[:70], "at": datetime.now().isoformat(timespec="minutes"), "messages": []}
     chat["messages"] = retry_base(chat["messages"], text, again)
     last = next((m for m in reversed(chat["messages"]) if m["role"] == "assistant"), None)
+    if last and not again and WRONG.search(text) and last.get("feedback") != "down":
+        with LOCK:
+            feedback(chat, sum(m["role"] == "assistant" for m in chat["messages"]) - 1, False)
     auto_tier, aqua, auto_search = route(text, bool(last and last.get("aqua")))
     tier = auto_tier if tier is None else tier
     searching = auto_search if want_search is None else want_search
@@ -867,6 +920,9 @@ def answer(chat_id, text, tier, want_search, send, again=False, chosen=None):
     web = bool(results)
     if aqua and not look and reply is None:
         results = with_house(results, query, aqua)
+        if results and not results[0].get("url"):
+            # The notes come first now: the page numbers its chips as the model numbers the sources.
+            send("sources", [{"title": r["title"], "url": r["url"], "host": r["host"]} for r in results])
     model = chosen["name"] if chosen else {0: None, 1: QUICK, 2: DEEP, 3: VISION}[tier]
     send("tier", {"tier": tier, "name": TIER_NAMES[tier], "model": model, "aqua": aqua, "search": web})
     if reply is not None:
@@ -918,6 +974,7 @@ def answer(chat_id, text, tier, want_search, send, again=False, chosen=None):
     chat["messages"] += [{"role": "user", "content": text, "at": stamp},
                          {"role": "assistant", "content": reply, "at": stamp, "tier": tier, "aqua": aqua, "model": model,
                           "thinking": "".join(thought)[:20000],
+                          "query": query if web else None,
                           "sources": [{"title": r["title"], "url": r["url"], "host": r["host"]} for r in results]}]
     chat["at"] = stamp
     with LOCK:
@@ -1060,6 +1117,18 @@ class Handler(BaseHTTPRequestHandler):
         if rest == "api/memory/edit":
             edit_fact(str(data.get("id", "")), str(data.get("text", "")).strip())
             return self.reply(200, b"{}")
+        if rest == "api/feedback":
+            good = data.get("good")
+            cid = str(data.get("id", ""))
+            n = data.get("n")
+            if not (good is None or isinstance(good, bool)) or not isinstance(n, int) or not CHAT_ID.fullmatch(cid):
+                return self.reply(400, b"{}")
+            with LOCK:
+                chat = load_chat(cid)
+                found = bool(chat) and feedback(chat, n, good)
+                if found:
+                    write_json(chat_path(cid), chat)
+            return self.reply(200 if found else 404, b"{}")
         if rest == "api/memory/forget":
             forget(str(data.get("id", "")))
             return self.reply(200, b"{}")

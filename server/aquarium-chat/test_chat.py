@@ -1,4 +1,7 @@
 """The parts of chat.py that decide things, without a model or a phone: python3 -m unittest test_chat"""
+import json
+import os
+import tempfile
 import time
 import unittest
 
@@ -230,6 +233,45 @@ class Improvements(unittest.TestCase):
             self.assertFalse(chat.public(private), private)
         self.assertEqual(chat.read_page({"url": "http://192.168.1.76:8090/x", "content": "c"}),
                          {"url": "http://192.168.1.76:8090/x", "content": "c"})
+
+
+class Feedback(unittest.TestCase):
+    def setUp(self):
+        self.saved = chat.FEEDBACK, chat.HOME
+        chat.HOME = tempfile.mkdtemp()
+        chat.FEEDBACK = os.path.join(chat.HOME, "feedback.jsonl")
+
+    def tearDown(self):
+        chat.FEEDBACK, chat.HOME = self.saved
+
+    def test_a_thumb_is_kept_and_logged(self):
+        c = {"id": "abc", "messages": [
+            {"role": "user", "content": "why is my water cloudy"},
+            {"role": "assistant", "content": "A bacterial bloom.", "query": "aquarium cloudy water", "model": "m",
+             "sources": [{"host": "your notes", "url": ""}, {"host": "fishlore.com", "url": "https://fishlore.com/x"}]}]}
+        self.assertTrue(chat.feedback(c, 0, False))
+        self.assertEqual("down", c["messages"][1]["feedback"])
+        logged = json.loads(open(chat.FEEDBACK, encoding="utf-8").read())
+        self.assertEqual(("why is my water cloudy", "aquarium cloudy water", ["fishlore.com"], False),
+                         (logged["q"], logged["query"], logged["hosts"], logged["good"]))
+        self.assertTrue(chat.feedback(c, 0, None))
+        self.assertNotIn("feedback", c["messages"][1], "taken back")
+        self.assertFalse(chat.feedback(c, 1, True), "no second answer")
+
+    def test_thats_wrong(self):
+        for said in ("That's wrong", "thats wrong, they lay eggs on the glass", "No, that's not right", "incorrect"):
+            self.assertTrue(chat.WRONG.search(said), said)
+        for said in ("what is wrong with my shrimp", "is it wrong to feed twice", "the right temperature"):
+            self.assertFalse(chat.WRONG.search(said), said)
+
+    def test_sites_marked_wrong_go_last(self):
+        line = lambda good, *hosts: json.dumps({"good": good, "hosts": list(hosts)})
+        lines = [line(False, "bad.com", "ok.com"), line(False, "bad.com"), line(True, "ok.com"), line(None, "x.com"), "junk"]
+        self.assertEqual({"bad.com"}, chat.doubted_hosts(lines))
+        with open(chat.FEEDBACK, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines))
+        found = [{"title": t, "url": f"https://{t}/p", "content": ""} for t in ("bad.com", "ok.com")]
+        self.assertEqual(["ok.com", "bad.com"], [r["host"] for r in chat.pick_results(found)])
 
 
 class Cooling(unittest.TestCase):
