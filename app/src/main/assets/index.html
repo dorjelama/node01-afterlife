@@ -31,6 +31,9 @@
   #watch label { display: flex; gap: 8px; align-items: center; cursor: pointer; }
   #watch input { flex: none; width: 18px; height: 18px; margin: 0; accent-color: #ffb000; }
   #activity-log { margin: 8px 0; padding-left: 20px; color: #9a9a9a; }
+  summary { cursor: pointer; color: #e8e8e8; }
+  summary:hover, summary:focus-visible { color: #ffb000; outline: none; }
+  ul.say { margin: 8px 0; padding-left: 20px; color: #9a9a9a; }
   nav.tabs { display: flex; gap: 0; margin: 0 0 20px; border-bottom: 1px solid #333; }
   nav.tabs a { padding: 8px 16px; color: #9a9a9a; text-decoration: none; letter-spacing: .12em; font-size: 13px;
                border: 1px solid transparent; border-bottom: none; margin-bottom: -1px; }
@@ -43,6 +46,40 @@
 <nav class="tabs" aria-label="Pages"><a href="./" aria-current="page">NODE</a><a href="aquarium">AQUARIUM</a></nav>
 <h1>NODE COMPANION</h1>
 <p>The face on your desk. What it sees stays on the phone unless you open the camera view below.</p>
+
+<h2>TALK TO IT</h2>
+<p>Tap the screen or wave over its top edge, wait for the blip, and say one sentence, in English or Nepali.
+If it does not understand, it says what it heard and the nearest thing it knows; say <b>yes</b> to do that.</p>
+<details>
+  <summary>What you can say</summary>
+  <ul class="say">
+    <li>What time is it? · What's the date?</li>
+    <li>Set a timer for 5 minutes · Focus for 50 minutes · Start a stopwatch · How long? · Cancel the timer</li>
+    <li>Remind me in 10 minutes to stretch · Remind me at 5:30 to call mom · Remind me tomorrow at 9 / on Friday at 5</li>
+    <li>Remind me to stretch every 45 minutes · What reminders do I have? · Cancel the stretch reminder</li>
+    <li>Wake me at 7 am · Cancel the alarm · Take a note: buy milk · OK (dismisses a note)</li>
+    <li>What's the weather? · Will it rain tomorrow? · What's the news? · News about cricket</li>
+    <li>What is Claude doing? · How much of my session is left? · Allow / Deny (while Claude waits)</li>
+    <li>What's 17 times 23? · 15% of 2400 · 10 km in miles · 20 celsius in fahrenheit</li>
+    <li>I fed the fish · Water change done · How is the tank? · When did I last change the water?</li>
+    <li>Be quiet · Be quiet for an hour · Quiet until morning · You can talk · Louder · Quieter</li>
+    <li>Go to sleep · Wake up · Speak Nepali · English · What's your address?</li>
+    <li>Flip a coin · Roll a dice · Pick a number between 1 and 10 · Spell Kathmandu · Say hello · Sing</li>
+    <li>That's wrong (after an answer) · Help · Gestures · Hi · How are you? · Thank you · Bye</li>
+    <li>Anything else in English goes to the AI on your server, if it is running: "who wrote Harry Potter?"</li>
+  </ul>
+</details>
+
+<h2>TOUCH IT</h2>
+<ul class="say">
+  <li><b>Tap</b> the screen, or <b>wave</b> over its top edge: talk to it. Also dismisses a note, wakes it from "go to sleep", or stops listening.</li>
+  <li><b>Hold</b> a finger on it: your tasks, and this page's address for 30 seconds. Tap a task for its details and <b>✓ MARK DONE</b>; tap beside the list to close it.</li>
+  <li><b>Swipe sideways</b>: hand tracking on or off. It turns itself off after a minute with no hand in view.</li>
+  <li><b>Swipe up or down</b>: hide or show the corner readouts (usage, time, PC load). A running timer always shows.</li>
+  <li><b>Rub</b> back and forth: hearts. Petting never opens the microphone.</li>
+  <li><b>Knock</b> the desk: it startles; in a dark room, the time shows for six seconds. <b>Shake</b> the phone: it goes woozy.</li>
+  <li>Swipes that start at a screen edge are left to the system.</li>
+</ul>
 
 <h2>DESK NOTE</h2>
 <form id="note">
@@ -157,8 +194,9 @@ thinking and narrowing its eyes while Claude works.</p>
 <h2>CLAUDE CODE</h2>
 <p>Add these hooks to <code>~/.claude/settings.json</code> on the PC, merged into any
 <code>hooks</code> you already have. Each runs in the background and gives up after
-2 seconds, so a sleeping phone never slows Claude down. The address is filled in for
-this phone.</p>
+2 seconds, so a sleeping phone never slows Claude down — except <code>PermissionRequest</code>,
+which waits up to a minute so you can say <b>allow</b> or <b>deny</b> to NODE. The address is
+filled in for this phone.</p>
 <textarea id="hooks" readonly spellcheck="false" aria-label="Hook settings"></textarea>
 <div class="row">
   <button type="button" id="copy">Copy</button>
@@ -392,9 +430,13 @@ document.getElementById('tour').onclick = async () => {
 // Single quotes around @- keep both Git Bash and PowerShell from reading it.
 const command = "curl.exe -s -m 2 -H Content-Type:application/json --data-binary '@-' " + base + 'claude';
 const hook = { type: 'command', command, async: true };
-const events = ['UserPromptSubmit', 'PermissionRequest', 'Notification', 'PostToolUse',
+const events = ['UserPromptSubmit', 'Notification', 'PostToolUse',
   'PostToolUseFailure', 'Stop', 'SessionEnd'];
 const settings = { hooks: Object.fromEntries(events.map((e) => [e, [{ hooks: [hook] }]])) };
+// Not in the background: it waits up to a minute for "allow" or "deny" said to NODE.
+// An absent phone fails to connect within 2 seconds, and Claude asks on the PC as usual.
+const ask = "curl.exe -s --connect-timeout 2 -m 60 -H Content-Type:application/json --data-binary '@-' " + base + 'claude/ask';
+settings.hooks.PermissionRequest = [{ hooks: [{ type: 'command', command: ask, timeout: 70 }] }];
 const hooks = document.getElementById('hooks');
 hooks.value = JSON.stringify(settings, null, 2);
 

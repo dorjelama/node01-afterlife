@@ -133,9 +133,12 @@ with or without "Hey Buddy", is still in the code, switched off: `WAKE` in `Node
 | "Set a timer for 5 minutes" | "पाँच मिनेटको टाइमर" | Rings and says so when it runs out |
 | "Focus" / "Focus for 50 minutes" | "फोकस" | 25 minutes unless you say otherwise, then tells you to take a break |
 | "Cancel the timer" | "टाइमर रद्द गर" | Calls off timers and repeating nudges alike |
+| "Cancel the stretch reminder" / "Stop reminding me to stretch" / "Cancel the alarm" | | Only that one: a reminder with every word you named in it, or a set alarm. "Cancel the reminder" with nothing else still calls them all off |
+| "What reminders do I have?" | "सम्झनाहरू" | The first three, soonest first, and how many more: "call mom, tomorrow at 9:00 AM" |
 | "Remind me to stretch every 45 minutes" | "हरेक ४५ मिनेटमा पानी पिउन सम्झाउनु" | Only while the camera can see you are there: a nudge you walked away from comes round again instead of piling up |
 | "Remind me in 10 minutes to stretch" | "दस मिनेटपछि पानी पिउन सम्झाउनु" | Shows and reads it out then |
 | "Remind me at 5:30 to call mom" | "५ बजे पानी पिउन सम्झाउनु" | At that time today, or tomorrow if it has passed. Without "am" or "pm" it takes whichever comes first |
+| "Remind me tomorrow at 9 to call mom" / "on Friday at 5" | "भोलि ५ बजे पानी पिउन सम्झाउनु" | That day, up to a week ahead. Without "am" or "pm", 7 to 11 is morning and 12 to 6 afternoon ("tomorrow evening at 7" is 7 pm); with no time at all, 9 am |
 | "Wake me at 7 am" / "Set an alarm for 6:30" | "७ बजे उठाउ" | Chirps every 10 seconds until you tap it, dark room or not. Say "am" or "pm", or it takes the next time the clock reads that |
 | "Take a note: buy milk" | "नोट दूध किन्नु" | A desk note, shown now |
 | "What's 17 times 23?" / "15% of 2400" | "१० जोड ५" | Two numbers and one operator — plus, minus, times, divided by, percent of |
@@ -152,12 +155,14 @@ with or without "Hey Buddy", is still in the code, switched off: `WAKE` in `Node
 | "Louder" / "Quieter" | "ठूलो स्वर" / "बिस्तारै" | One step of the phone's media volume |
 | "I fed the fish" / "Water change done" / "Cleaned the filter" | "माछालाई खाना दिएँ" / "पानी फेरें" | Logged for the [aquarium](#aquarium); a second feeding within 4 hours gets a word about overfeeding |
 | "When did I last change the water?" / "How is the tank?" | "माछा कस्तो छ?" | When it was done; how the tank is doing, answered by the AI on your server from all it knows |
-| "Be quiet" / "You can talk" | "चुप" | Quiet mode: no chirps or spoken lines for Claude or small talk, amber still shows. Alarms still ring. Until you say "you can talk", or the app restarts |
+| "Be quiet" / "You can talk" | "चुप" | Quiet mode: no chirps or spoken lines for Claude or small talk, amber still shows. Alarms still ring. Until you say "you can talk", restarts included |
+| "Be quiet for an hour" / "Quiet until morning" | "एक घण्टा चुप" / "बिहानसम्म चुप" | The same, for that long or until 7 am ("tonight" too), then it talks again by itself |
 | "Sing" | "गीत गाऊ" | Seven notes and a bounce, which is as much singing as a dot-matrix face can manage |
 | "What's the news?" / "News about cricket" | "समाचार" | The top three headlines from Google News, in English |
 | "Will it rain tomorrow?" / "What's the weather?" | "भोलि मौसम कस्तो छ?" | Now and the rest of today, or tomorrow: the sky, low and high, and the chance of rain |
 | "Set a timer for 10 minutes and remind me at 5 to call mum" | | Both, answered together. Only where each half is a request on its own, so "remind me to call dad and wish him good night" stays one reminder |
-| "Help" | "मद्दत" | Lists these |
+| "Help" | "मद्दत" | Four examples; the full list is on its page, under **TALK TO IT** |
+| "Gestures" / "How do I touch you?" | "इशारा" | Tap, hold, swipe and rub, read out; also on its page, under **TOUCH IT** |
 | "Hi" / "Hello" | "नमस्ते" | Says hi back, with a wink |
 | "Good morning" / "Good afternoon" / "Good evening" | "शुभ प्रभात" / "शुभ दिन" / "शुभ साँझ" | Says it back: "Good morning!" |
 | "Nice to meet you" / "Good to see you" | "भेटेर खुसी लाग्यो" | "Nice to see you too!" |
@@ -176,8 +181,10 @@ conversation: "who wrote Harry Potter?", then "when was she born?". Meanwhile th
 rebuild themselves as a small cat, which plays until the answer is ready -- walking to and fro,
 turning at the edges, sitting or lying down a while with its tail flicking, stretching out flat,
 hopping, crouching and pouncing -- and then streams back into eyes: about 2 seconds for a command
-and 4 for a reply on the server's CPU, more for a question, which is searched first. Every unmatched Nepali sentence gets "Sorry, I
-didn't catch that".
+and 4 for a reply on the server's CPU, more for a question, which is searched first. A sentence it still
+cannot place -- every unmatched Nepali one, or English the model has nothing for -- gets what it heard and
+the nearest thing it knows, matched by spelling: "I heard "flip a coyne". Did you mean "flip a coin"?" Say
+**yes** within 30 seconds and it does it; with nothing close, it says so and suggests "help".
 
 **Offline first, online if need be.** NODE asks the phone's speech recognizer to work offline,
 which needs the Google app's offline model for the language (Google app → profile picture →
@@ -712,8 +719,9 @@ Everything configurable is a constant — there is no settings screen, by design
 - It cannot see in a dark room, so in the dark it sleeps rather than pretending to follow you.
 - Everything stops whenever NODE is not in front — the power button included.
 - Only one Claude Code PC is expected; sessions from several PCs work, but share one face.
-- A clock-time reminder reaches today or tomorrow, whichever comes first — there is no "on
-  Friday" and no "tomorrow at nine". A desk note from the page is still due now or within 24 hours.
+- A reminder reaches a week ahead at most — "tomorrow" or a weekday, not a date like "the 20th".
+  A desk note from the page is still due now or within 24 hours.
+- Cancelling one reminder by name is English only; in Nepali, "टाइमर रद्द गर" calls them all off.
 - No wake word: you tap or wave to talk to it, by design.
 - Voice understands a fixed set of phrasings and greetings, not free conversation.
 - No converting one calendar to the other by voice. Spoken into the English recognizer, a

@@ -18,6 +18,8 @@ import kotlin.concurrent.thread
  *
  * - `GET  /<key>/`        the page: send a desk note, set up Claude Code
  * - `POST /<key>/claude`  a Claude Code hook event, as the hook's own JSON
+ * - `POST /<key>/claude/ask` a PermissionRequest, held open until it is allowed or denied by voice:
+ *                         the hook's decision as JSON, or 204 when no answer came and Claude asks on the PC
  * - `POST /<key>/note`    a desk note, as a form: `text`, `in` (minutes)
  * - `POST /<key>/face`    plays an animation or holds an expression, as a form: `play`
  * - `POST /<key>/say`     a line to read out once, as a form: `text`
@@ -58,6 +60,8 @@ class HttpServer(
     private val key: String,
     private val page: ByteArray,
     private val onClaude: (Map<String, String>) -> Unit,
+    /** Blocks the connection's thread until an answer: the decision JSON, or null for none. */
+    private val onClaudeAsk: (Map<String, String>) -> String?,
     private val onNote: (text: String, inMinutes: Int) -> Unit,
     private val onFace: (play: String) -> Unit,
     private val onSay: (text: String) -> Unit,
@@ -138,6 +142,10 @@ class HttpServer(
                     Route.Claude -> readBody(head, input, out)?.let { body ->
                         respond(out, 204)
                         onClaude(JsonFields.extract(String(body, Charsets.UTF_8), ClaudeSessions.FIELDS))
+                    }
+                    Route.ClaudeAsk -> readBody(head, input, out)?.let { body ->
+                        val decision = onClaudeAsk(JsonFields.extract(String(body, Charsets.UTF_8), ClaudeSessions.FIELDS))
+                        if (decision == null) respond(out, 204) else send(out, 200, "application/json", decision.toByteArray())
                     }
                     Route.Note -> readBody(head, input, out)?.let { body ->
                         val form = parseForm(String(body, Charsets.UTF_8))
@@ -356,6 +364,7 @@ class HttpServer(
     sealed interface Route {
         data object Page : Route
         data object Claude : Route
+        data object ClaudeAsk : Route
         data object Note : Route
         data object Face : Route
         data object Say : Route
@@ -435,6 +444,7 @@ class HttpServer(
             return when {
                 method == "GET" && rest == "" -> Route.Page
                 method == "POST" && rest == "claude" -> Route.Claude
+                method == "POST" && rest == "claude/ask" -> Route.ClaudeAsk
                 method == "POST" && rest == "note" -> Route.Note
                 method == "POST" && rest == "face" -> Route.Face
                 method == "POST" && rest == "say" -> Route.Say

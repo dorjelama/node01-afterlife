@@ -176,10 +176,11 @@ class Rephraser(private val server: String = SERVER, private val model: String =
             "what time is it", "what's the date", "set a timer for 10 minutes", "focus for 25 minutes",
             "cancel the timer", "remind me in 20 minutes to stretch", "remind me at 5 30 pm to call mum",
             "set an alarm for 7 am", "remind me every 30 minutes to drink water", "take a note buy milk",
+            "remind me tomorrow at 9 am to call mum", "what reminders do i have", "cancel the stretch reminder",
             "what is claude doing", "how much of my session is left", "when does my session reset",
             "6 plus 2", "6 minus 2", "6 times 2", "6 divided by 2", "5 km in miles", "20 celsius in fahrenheit",
-            "start a stopwatch", "how long", "louder", "quieter", "go to sleep", "wake up", "be quiet", "you can talk", "flip a coin",
-            "pick a number between 1 and 10", "help", "sing", "dismiss",
+            "start a stopwatch", "how long", "louder", "quieter", "go to sleep", "wake up", "be quiet", "be quiet for an hour", "quiet until morning", "you can talk", "flip a coin",
+            "pick a number between 1 and 10", "help", "gestures", "sing", "dismiss",
             "i fed the fish", "water change done", "i cleaned the filter", "i trimmed the plants",
             "i added fertiliser", "how is the tank", "when did i last change the water", "that's wrong",
         )

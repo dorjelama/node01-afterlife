@@ -41,6 +41,8 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
 import java.util.Locale
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import org.json.JSONArray
 import org.json.JSONObject
@@ -79,6 +81,13 @@ class NodeActivity : Activity() {
     private val page by lazy { assets.open("index.html").use { it.readBytes() } }
 
     private val sessions = ClaudeSessions()
+
+    /**
+     * Permission requests whose hooks are held open for "allow" or "deny", by
+     * session, newest last. Main thread only; each future is completed once,
+     * with the answer or with null to let Claude ask on the PC instead.
+     */
+    private val asking = LinkedHashMap<String, CompletableFuture<Boolean?>>()
     private val inbox by lazy { Inbox.decode(prefs.getString(KEY_INBOX, null)) }
     private val tasks by lazy { Tasks.decode(prefs.getString(KEY_TASKS, null)) }
 
@@ -201,8 +210,13 @@ class NodeActivity : Activity() {
     private var replyUntilMs = 0L
     private var voiceAsleep = false
 
-    /** Told "be quiet": Claude's chirps and every unprompted line stay silent until "you can talk". */
-    private var quiet = false
+    /**
+     * Told "be quiet": Claude's chirps and every unprompted line stay silent
+     * until this wall-clock moment -- an hour on, the morning, or [Long.MAX_VALUE]
+     * until "you can talk". In prefs, so a restart does not end it unannounced.
+     */
+    private var quietUntilMs = 0L
+    private val quiet get() = System.currentTimeMillis() < quietUntilMs
 
     /** The language NODE listens for first and last answered in. */
     private var voiceLang = Lang.EN
@@ -243,6 +257,10 @@ class NodeActivity : Activity() {
     /** NODE's last answer to a question, as (question, answer), for "that's wrong"; and when it was said. */
     private var answered: Pair<String, String>? = null
     private var answeredAtMs = NEVER
+
+    /** What "did you mean ...?" offered last, for a "yes"; and when. */
+    private var suggested: String? = null
+    private var suggestedAtMs = NEVER
     private var undimUntilMs = 0L
     private var tappedUrl = ""
     private var shownNote: Inbox.Note? = null
@@ -346,6 +364,7 @@ class NodeActivity : Activity() {
         chirp.start()
         startSenses()
         voiceLang = runCatching { Lang.valueOf(prefs.getString(KEY_VOICE_LANG, null) ?: "") }.getOrDefault(Lang.EN)
+        quietUntilMs = prefs.getLong(KEY_QUIET_UNTIL, 0L)
         usage = SessionUsage.decode(prefs.getString(KEY_USAGE, null))
         detailsShown = prefs.getBoolean(KEY_DETAILS, true)
         // Where it already stood at startup is not news: note it without saying it.
@@ -723,6 +742,8 @@ class NodeActivity : Activity() {
     override fun onStop() {
         server?.stop()
         server = null
+        asking.values.forEach { it.complete(null) }
+        asking.clear()
         wifiLock?.release()
         unregisterReceiver(batteryWatch)
         getSystemService(DisplayManager::class.java).unregisterDisplayListener(rotationWatch)
@@ -1370,6 +1391,16 @@ class NodeActivity : Activity() {
      * miss goes once to NODE's own model, if it has one: see [think].
      */
     private fun answer(text: String, rephrased: Boolean = false) {
+        if (asking.isNotEmpty() && !rephrased) Assistant.allowOrDeny(text)?.let { return answerClaude(it, Assistant.langOf(text)) }
+        // "Yes" to "did you mean ...?" does it; "no" lets it go.
+        val offer = suggested?.takeIf { !rephrased && SystemClock.elapsedRealtime() - suggestedAtMs < SUGGEST_WITHIN_MS }
+        if (offer != null) Assistant.allowOrDeny(text)?.let { yes ->
+            suggested = null
+            if (yes) return answer(offer, rephrased = true)
+            val lang = Assistant.langOf(text)
+            say(if (lang == Lang.NE) "हुन्छ।" else "OK.", lang, speak = true)
+            return reevaluate()
+        }
         // "Set a timer for 10 minutes and remind me at 5 to call mum": both, answered as one.
         val said = (if (rephrased) null else Assistant.split(text)) ?: listOf(text)
         val commands = said.map { Assistant.parse(it) }
@@ -1394,6 +1425,7 @@ class NodeActivity : Activity() {
             stopwatchMs = prefs.getLong(KEY_STOPWATCH, 0L).takeIf { it > 0 }?.let { wall - it }?.takeIf { it >= 0 },
             tank = tank,
             answered = answered != null && now - answeredAtMs < WRONG_WITHIN_MS,
+            upcoming = inbox.all.toList(),
         )
         if (said.size == 1 && command == Command.TankStatus && lang == Lang.EN && model != null && !thinking) {
             return tankStatus(text, model, facts)
@@ -1403,19 +1435,24 @@ class NodeActivity : Activity() {
                 is Command.Timer -> c.ms?.let { inbox.add(Assistant.timeUp(lang), it, wall, Inbox.Kind.TIMER) }
                 is Command.Focus -> inbox.add(Assistant.focusDone(lang), c.ms, wall, Inbox.Kind.TIMER)
                 Command.CancelTimer -> inbox.cancelTimers(wall)
+                is Command.CancelReminder -> inbox.cancel(c.topic, c.alarm)
                 is Command.Remind -> inbox.add(c.text, c.ms, wall, Inbox.Kind.REMINDER)
                 is Command.RemindAt -> {
-                    val due = Assistant.dueAt(facts.now, c.hour, c.minute, c.exact)
+                    val due = Assistant.dueAt(facts.now, c)
                     inbox.add(c.text, Duration.between(facts.now, due).toMillis(), wall, Inbox.Kind.REMINDER)
                 }
                 is Command.Alarm -> {
-                    val due = Assistant.dueAt(facts.now, c.hour, c.minute, c.exact)
+                    val due = Assistant.dueAt(facts.now, c)
                     inbox.add(Assistant.wakeUp(lang), Duration.between(facts.now, due).toMillis(), wall, Inbox.Kind.ALARM)
                 }
                 // Wall-clock, and in prefs, so it keeps counting through a screen off.
                 Command.StopwatchStart -> prefs.edit().putLong(KEY_STOPWATCH, wall).apply()
                 is Command.Volume -> adjustVolume(c.up)
-                is Command.Quiet -> quiet = c.on
+                is Command.Quiet -> {
+                    quietUntilMs = Assistant.quietUntil(facts.now, c)
+                        ?.let { it.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli() } ?: Long.MAX_VALUE
+                    prefs.edit().putLong(KEY_QUIET_UNTIL, quietUntilMs).apply()
+                }
                 Command.Sing -> {
                     face.play(Act.JOY)
                     chirp.sing()
@@ -1463,7 +1500,11 @@ class NodeActivity : Activity() {
         // against what the recognizer really returns. What it understood -- a
         // note, a reminder -- is never written down.
         if (command == Command.Unknown) Log.d(TAG, "voice: no match for \"$text\"")
-        say(replies.joinToString(" "), lang, speak = true)
+        // Not understood: say what was heard, and offer the nearest thing NODE does.
+        suggested = if (commands.size == 1 && command == Command.Unknown) Assistant.nearest(text, Assistant.suggestions(lang)) else null
+        suggestedAtMs = SystemClock.elapsedRealtime()
+        val words = if (commands.size == 1 && command == Command.Unknown) Assistant.didntCatch(text, suggested, lang) else replies.joinToString(" ")
+        say(words, lang, speak = true)
         voiceLang = lang
         prefs.edit().putString(KEY_VOICE_LANG, lang.name).apply()
         reevaluate()
@@ -1705,9 +1746,51 @@ class NodeActivity : Activity() {
         reevaluate()
     }
 
+    /**
+     * "Allow" or "deny", said while a permission request waits: answers the
+     * newest one, the one NODE last read out. Its hook passes the answer to Claude.
+     */
+    private fun answerClaude(allow: Boolean, lang: Lang) {
+        val (id, waiting) = asking.entries.last()
+        asking.remove(id)
+        waiting.complete(allow)
+        Log.d(TAG, "claude: ${if (allow) "allowed" else "denied"} by voice")
+        face.play(if (allow) Act.JOY else Act.HMM)
+        say(Assistant.claudeAnswered(allow, lang), lang, speak = true)
+        reevaluate()
+    }
+
+    /**
+     * On a connection thread: shows a permission request like any other, then
+     * holds the hook for up to [ASK_WAIT_MS] for "allow" or "deny". Null when
+     * no answer came, so Claude asks on the PC as it always did.
+     */
+    private fun askClaude(http: HttpServer, fields: Map<String, String>): String? {
+        val id = fields[ClaudeSessions.SESSION_ID] ?: return null
+        val answer = CompletableFuture<Boolean?>()
+        mainExecutor.execute {
+            if (server !== http) {
+                answer.complete(null)
+            } else {
+                // A newer request from the same session replaces the older one, which goes to the PC.
+                asking.put(id, answer)?.complete(null)
+                onClaude(fields)
+            }
+        }
+        val allow = try {
+            answer.get(ASK_WAIT_MS, TimeUnit.MILLISECONDS)
+        } catch (e: Exception) {
+            null // timed out, or the activity stopped
+        }
+        mainExecutor.execute { asking.remove(id, answer) }
+        return allow?.let { Approval.decision(it) }
+    }
+
     /** On the main thread. Only a handful of fields of the hook's JSON ever arrive here. */
     private fun onClaude(fields: Map<String, String>) {
         val now = SystemClock.elapsedRealtime()
+        // Claude has moved on -- answered at the PC, or stopped -- so a spoken answer must not reach a stale request.
+        if (fields[ClaudeSessions.EVENT] in MOVED_ON) fields[ClaudeSessions.SESSION_ID]?.let { asking.remove(it)?.complete(null) }
         val entered = sessions.onEvent(fields, now)
         Log.d(TAG, "claude ${fields[ClaudeSessions.EVENT]} -> ${entered ?: "no change"}")
         // Dark room or not: work happens at night, and Claude finishing or waiting is worth a sound.
@@ -2097,6 +2180,7 @@ class NodeActivity : Activity() {
             urlKey,
             page,
             onClaude = { fields -> mainExecutor.execute { if (server === http) onClaude(fields) } },
+            onClaudeAsk = { fields -> askClaude(http, fields) },
             onNote = { text, minutes -> mainExecutor.execute { if (server === http) onNote(text, minutes) } },
             onFace = { play -> mainExecutor.execute { if (server === http) onFacePlay(play) } },
             onSay = { text -> mainExecutor.execute { if (server === http) onSay(text) } },
@@ -2331,6 +2415,10 @@ class NodeActivity : Activity() {
         const val KEY_TASKS = "tasks"
         const val KEY_DETAILS = "details_shown"
         const val KEY_VOICE_LANG = "voice_lang"
+        const val KEY_QUIET_UNTIL = "quiet_until"
+
+        /** How long a "yes" still answers "did you mean ...?". */
+        const val SUGGEST_WITHIN_MS = 30_000L
         const val KEY_USAGE = "session_usage"
         const val KEY_STOPWATCH = "stopwatch_started"
         const val KEY_WATCH = "watch"
@@ -2407,6 +2495,12 @@ class NodeActivity : Activity() {
 
         /** At most one sad face this often: a run of failures is one wince, not a sulk. */
         const val WINCE_GAP_MS = 30_000L
+
+        /** How long a permission request waits for "allow" or "deny"; the hook's curl gives up at 60 s. */
+        const val ASK_WAIT_MS = 50_000L
+
+        /** Hook events after which a waiting permission request is no longer the question. */
+        val MOVED_ON = setOf("UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop", "SessionEnd")
 
         /** Let the chirp finish before reading a due note aloud. */
         const val SPEAK_AFTER_CHIRP_MS = 450L

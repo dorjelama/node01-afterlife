@@ -157,4 +157,25 @@ class InboxTest {
         assertEquals(listOf("Buy fish food"), inbox.all.map { it.text })
         assertFalse("nothing left to take back", inbox.withdraw("The server is hot"))
     }
+
+    @Test
+    fun cancelsOnlyTheNamedReminderAndNeverATimer() {
+        val inbox = Inbox()
+        inbox.add("stretch your back", 60_000L, 0L, Kind.REMINDER, repeatMs = 60_000L)
+        inbox.add("call mom", 60_000L, 0L, Kind.REMINDER)
+        inbox.add("stretch", 60_000L, 0L, Kind.TIMER)
+        inbox.add("Wake up!", 60_000L, 0L, Kind.ALARM)
+        assertTrue(inbox.cancel("stretch", alarm = false))
+        assertEquals(listOf("Wake up!", "call mom", "stretch"), inbox.all.map { it.text }.sorted())
+        assertFalse("every word must be there", inbox.cancel("call dad", alarm = false))
+        assertTrue(inbox.cancel("", alarm = true))
+        assertEquals(listOf("call mom", "stretch"), inbox.all.map { it.text }.sorted())
+        assertFalse("no words cancel nothing", inbox.cancel("", alarm = false))
+    }
+
+    @Test
+    fun keepsAReminderAWeekAhead() {
+        val week = 7 * 24 * 3_600_000L
+        assertEquals(week, Inbox().add("pay rent", week, 0L, Kind.REMINDER)!!.dueMs)
+    }
 }

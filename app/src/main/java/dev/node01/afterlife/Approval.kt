@@ -33,6 +33,16 @@ object Approval {
         return Inbox.clean("Claude wants to $unnamed.", MAX_CHARS)
     }
 
+    /**
+     * What the PermissionRequest hook prints to answer Claude Code: allow this
+     * one call, or deny it and let Claude carry on. Never an "always allow".
+     */
+    fun decision(allow: Boolean): String = if (allow) {
+        """{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"""
+    } else {
+        """{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"Denied by voice on NODE."}}}"""
+    }
+
     /** "Delete the build folder" -> "delete the build folder"; "NPM install" keeps its capitals. */
     private fun lowerFirst(s: String) = if (s.getOrNull(1)?.isLowerCase() == true) s.replaceFirstChar { it.lowercase() } else s
 

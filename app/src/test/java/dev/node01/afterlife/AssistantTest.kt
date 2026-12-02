@@ -522,12 +522,12 @@ class AssistantTest {
             "Alarm set for 7:00 PM. Tap me to turn it off.",
             Assistant.reply(Command.Alarm(7, 0, false), Lang.EN, f),
         )
-        // Say "am" for the morning, and it is tomorrow's.
+        // Say "am" for the morning, and it is tomorrow's -- and says so.
         assertEquals(
-            "Alarm set for 7:00 AM. Tap me to turn it off.",
+            "Alarm set for tomorrow at 7:00 AM. Tap me to turn it off.",
             Assistant.reply(Command.Alarm(7, 0, true), Lang.EN, f),
         )
-        assertTrue(Assistant.reply(Command.Alarm(7, 0, true), Lang.NE, f).startsWith("बिहान ७:०० बजे"))
+        assertTrue(Assistant.reply(Command.Alarm(7, 0, true), Lang.NE, f).startsWith("भोलि बिहान ७:०० बजे"))
         assertEquals("Wake up!", Assistant.wakeUp(Lang.EN))
     }
 
@@ -719,4 +719,150 @@ class AssistantTest {
 
     private fun facts(now: LocalDateTime) =
         Assistant.Facts(now = now, claude = null, timerRunning = false, noteDue = false, address = null)
+
+    @Test
+    fun allowOrDenyTakesOnlyAWholeSentenceAnswer() {
+        for (yes in listOf("Allow", "yes", "Yes, allow it.", "go ahead", "approve", "हो")) assertEquals(yes, true, Assistant.allowOrDeny(yes))
+        for (no in listOf("Deny", "no", "No, don't.", "don't do it", "होइन", "नगर")) assertEquals(no, false, Assistant.allowOrDeny(no))
+        // Never a yes from inside a longer sentence, and "okay" stays a dismissal.
+        for (other in listOf("yes I think the weather is nice", "allow me to set a timer", "okay", "what is Claude doing", ""))
+            assertNull(other, Assistant.allowOrDeny(other))
+    }
+
+    // 2026-12-03 is a Thursday.
+    private val thursday10am = LocalDateTime.of(2026, 12, 3, 10, 0)
+
+    @Test
+    fun remindersOnANamedDay() {
+        val fri = java.time.DayOfWeek.FRIDAY
+        assertEquals(Command.RemindAt(9, 0, false, "call mom", tomorrow = true), parse("remind me tomorrow at 9 to call mom"))
+        assertEquals(Command.RemindAt(5, 0, false, "pay rent", weekday = fri), parse("remind me on Friday at 5 to pay rent"))
+        assertEquals(Command.RemindAt(19, 0, true, "call dad", tomorrow = true), parse("remind me tomorrow evening at 7 to call dad"))
+        assertEquals("a day and no hour is 9 am", Command.RemindAt(9, 0, true, "call mom", tomorrow = true),
+            parse("remind me tomorrow to call mom"))
+        assertEquals(Command.RemindAt(5, 0, false, "पानी पिउन", tomorrow = true), parse("भोलि ५ बजे पानी पिउन सम्झाउनु"))
+        assertEquals(Command.Alarm(6, 0, false, tomorrow = true), parse("wake me tomorrow at 6"))
+    }
+
+    @Test
+    fun aNamedDaySettlesTheHourByDaylight() {
+        val now = thursday10am
+        fun at(d: Int, h: Int) = LocalDateTime.of(2026, 12, d, h, 0)
+        assertEquals(at(4, 9), Assistant.dueAt(now, 9, 0, false, tomorrow = true))
+        assertEquals(at(4, 17), Assistant.dueAt(now, 5, 0, false, tomorrow = true))
+        assertEquals(at(4, 12), Assistant.dueAt(now, 12, 0, false, tomorrow = true))
+        assertEquals(at(4, 17), Assistant.dueAt(now, 5, 0, false, weekday = java.time.DayOfWeek.FRIDAY))
+        assertEquals("today, still ahead", at(3, 17), Assistant.dueAt(now, 5, 0, false, weekday = java.time.DayOfWeek.THURSDAY))
+        assertEquals("today, gone: next week", at(10, 9), Assistant.dueAt(now, 9, 0, false, weekday = java.time.DayOfWeek.THURSDAY))
+        assertEquals("just past midnight, tomorrow is today", at(3, 9),
+            Assistant.dueAt(LocalDateTime.of(2026, 12, 3, 1, 0), 9, 0, false, tomorrow = true))
+        assertEquals("an alarm is for the morning", at(4, 6), Assistant.dueAt(now, Command.Alarm(6, 0, false, tomorrow = true)))
+        assertEquals("no day: as before", at(3, 17), Assistant.dueAt(now, 5, 0, false))
+    }
+
+    @Test
+    fun repliesSayTheDay() {
+        val f = facts(thursday10am)
+        assertEquals("OK. Tomorrow at 9:00 AM, I'll remind you: call mom.",
+            Assistant.reply(Command.RemindAt(9, 0, false, "call mom", tomorrow = true), Lang.EN, f))
+        assertEquals("OK. On Monday at 5:00 PM, I'll remind you: pay rent.",
+            Assistant.reply(Command.RemindAt(5, 0, false, "pay rent", weekday = java.time.DayOfWeek.MONDAY), Lang.EN, f))
+        assertEquals("OK. At 5:30 PM, I'll remind you: call mom.",
+            Assistant.reply(Command.RemindAt(5, 30, false, "call mom"), Lang.EN, f))
+        assertTrue(Assistant.reply(Command.Alarm(7, 0, true, tomorrow = true), Lang.EN, f).startsWith("Alarm set for tomorrow at 7:00 AM."))
+    }
+
+    @Test
+    fun listsAndCancelsOneReminder() {
+        assertEquals(Command.ListReminders, parse("What reminders do I have?"))
+        assertEquals(Command.ListReminders, parse("do I have any reminders"))
+        assertEquals(Command.CancelReminder("stretch"), parse("cancel the stretch reminder"))
+        assertEquals(Command.CancelReminder("call mom"), parse("cancel the reminder to call mom"))
+        assertEquals(Command.CancelReminder("stretch"), parse("stop reminding me to stretch"))
+        assertEquals(Command.CancelReminder("", alarm = true), parse("cancel the alarm"))
+        assertEquals("no words left: everything, as before", Command.CancelTimer, parse("cancel the reminder"))
+        assertEquals(Command.CancelTimer, parse("cancel the timer"))
+
+        val now = thursday10am
+        val nowMs = now.atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+        val inbox = Inbox()
+        inbox.add("call mom", 7 * 3_600_000L, nowMs, Inbox.Kind.REMINDER)
+        inbox.add("stretch", 45 * 60_000L, nowMs, Inbox.Kind.REMINDER, repeatMs = 45 * 60_000L)
+        inbox.add("Wake up!", 21 * 3_600_000L, nowMs, Inbox.Kind.ALARM)
+        inbox.add("Time's up!", 5 * 60_000L, nowMs, Inbox.Kind.TIMER)
+        val f = facts(now).copy(upcoming = inbox.all.toList())
+        assertEquals("You have 3 reminders: stretch, every 45 minutes; call mom, at 5:00 PM; an alarm tomorrow at 7:00 AM.",
+            Assistant.reply(Command.ListReminders, Lang.EN, f))
+        assertEquals("You have no reminders.", Assistant.reply(Command.ListReminders, Lang.EN, facts(now)))
+        assertEquals("Cancelled: stretch.", Assistant.reply(Command.CancelReminder("stretch"), Lang.EN, f))
+        assertEquals("I couldn't find a reminder about laundry.", Assistant.reply(Command.CancelReminder("laundry"), Lang.EN, f))
+        assertEquals("Alarm cancelled.", Assistant.reply(Command.CancelReminder("", alarm = true), Lang.EN, f))
+    }
+
+    @Test
+    fun quietForAWhile() {
+        val hour = 3_600_000L
+        assertEquals(Command.Quiet(true, forMs = hour), parse("be quiet for an hour"))
+        assertEquals(Command.Quiet(true, forMs = 30 * 60_000L), parse("quiet for 30 minutes"))
+        assertEquals(Command.Quiet(true, untilMorning = true), parse("be quiet until morning"))
+        assertEquals(Command.Quiet(true, untilMorning = true), parse("quiet tonight"))
+        assertEquals(Command.Quiet(true, forMs = hour), parse("एक घण्टा चुप"))
+        assertEquals("plain: until told", Command.Quiet(true), parse("be quiet"))
+
+        val now = thursday10am
+        assertEquals(now.plusHours(1), Assistant.quietUntil(now, Command.Quiet(true, forMs = hour)))
+        assertEquals(LocalDateTime.of(2026, 12, 4, 7, 0), Assistant.quietUntil(now, Command.Quiet(true, untilMorning = true)))
+        assertEquals("just past midnight: this morning", LocalDateTime.of(2026, 12, 3, 7, 0),
+            Assistant.quietUntil(LocalDateTime.of(2026, 12, 3, 1, 0), Command.Quiet(true, untilMorning = true)))
+        assertNull(Assistant.quietUntil(now, Command.Quiet(true)))
+        assertEquals("you can talk: now", now, Assistant.quietUntil(now, Command.Quiet(false)))
+
+        val f = facts(now)
+        assertEquals("Quiet for 1 hour.", Assistant.reply(Command.Quiet(true, forMs = hour), Lang.EN, f))
+        assertEquals("Quiet until 7:00 AM.", Assistant.reply(Command.Quiet(true, untilMorning = true), Lang.EN, f))
+        assertEquals("Quiet mode.", Assistant.reply(Command.Quiet(true), Lang.EN, f))
+    }
+
+    @Test
+    fun suggestsTheNearestThingItKnows() {
+        val en = Assistant.suggestions(Lang.EN)
+        assertEquals("flip a coin", Assistant.nearest("flip a coyne", en))
+        assertEquals("what's the weather", Assistant.nearest("what's the whether like", en))
+        assertEquals("go to sleep", Assistant.nearest("go to slip", en))
+        // Nothing close: no guess.
+        assertNull(Assistant.nearest("my coffee is cold", en))
+        assertNull(Assistant.nearest("pass me the remote", en))
+        assertNull(Assistant.nearest("", en))
+        assertEquals("सिक्का उफार", Assistant.nearest("सिक्का उफारी", Assistant.suggestions(Lang.NE)))
+    }
+
+    @Test
+    fun everySuggestionIsUnderstood() {
+        for (lang in Lang.entries) for (s in Assistant.suggestions(lang)) assertNotEquals(s, Command.Unknown, parse(s))
+    }
+
+    @Test
+    fun saysWhatItHeard() {
+        assertEquals("I heard \"flip a coyne\". Did you mean \"flip a coin\"?", Assistant.didntCatch("flip a coyne", "flip a coin", Lang.EN))
+        assertEquals("I heard \"blah\", but I don't know that one. Say help for ideas.", Assistant.didntCatch("blah", null, Lang.EN))
+        assertTrue(Assistant.didntCatch("x".repeat(500), null, Lang.EN).length < 140)
+    }
+
+    @Test
+    fun helpIsShort() {
+        val f = facts(thursday10am)
+        for (lang in Lang.entries) assertTrue(Assistant.reply(Command.Help, lang, f).split(' ').size <= 35)
+    }
+
+    @Test
+    fun gesturesAreAskedFor() {
+        assertEquals(Command.Gestures, parse("gestures"))
+        assertEquals(Command.Gestures, parse("help with gestures"))
+        assertEquals(Command.Gestures, parse("how do I touch you"))
+        assertEquals(Command.Gestures, parse("इशारा"))
+        assertEquals(Command.Help, parse("help"))
+        val f = facts(thursday10am)
+        assertTrue(Assistant.reply(Command.Help, Lang.EN, f).contains("Say gestures"))
+        for (word in listOf("Tap", "Hold", "Swipe", "Rub")) assertTrue(word, Assistant.reply(Command.Gestures, Lang.EN, f).contains(word))
+    }
 }

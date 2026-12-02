@@ -39,4 +39,15 @@ class ApprovalTest {
         assertEquals("Claude wants to run tests.", Approval.describe("Bash", """{"description":"Run tests"}""", "claude"))
         assertNull(Approval.describe(null, "{}", "node01"))
     }
+
+    @Test
+    fun decisionAllowsOrDeniesOneCallOnly() {
+        assertEquals(
+            """{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}""",
+            Approval.decision(true),
+        )
+        val deny = Approval.decision(false)
+        assert(deny.contains(""""behavior":"deny""""))
+        assert(!deny.contains("updatedPermissions"))
+    }
 }

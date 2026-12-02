@@ -1,9 +1,13 @@
 package dev.node01.afterlife
 
+import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDateTime
 import java.time.LocalTime
 import java.time.ZoneId
+import java.time.format.TextStyle
+import java.time.temporal.ChronoUnit
+import java.time.temporal.TemporalAdjusters
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.random.Random
@@ -26,17 +30,34 @@ sealed interface Command {
     data class Remind(val ms: Long, val text: String) : Command
 
     /**
-     * "Remind me at half past five." [hour] is 0..23 when [exact] -- am, pm or
-     * an hour past twelve was said -- and 1..12 when it was not, for
-     * [Assistant.dueAt] to settle against the clock.
-     *
-     * shortcut: today or tomorrow only, whichever comes first; no "on Friday"
-     * or "tomorrow at 9". Upgrade when someone asks for a second day.
+     * "Remind me at half past five", "tomorrow at 9", "on Friday at 5". [hour]
+     * is 0..23 when [exact] -- am, pm or an hour past twelve was said -- and
+     * 1..12 when it was not, for [Assistant.dueAt] to settle against the clock
+     * and the day, if one was named.
      */
-    data class RemindAt(val hour: Int, val minute: Int, val exact: Boolean, val text: String) : Command
+    data class RemindAt(
+        val hour: Int,
+        val minute: Int,
+        val exact: Boolean,
+        val text: String,
+        val tomorrow: Boolean = false,
+        val weekday: DayOfWeek? = null,
+    ) : Command
 
     /** "Wake me at seven": like [RemindAt], but it keeps ringing until you tap it off. */
-    data class Alarm(val hour: Int, val minute: Int, val exact: Boolean) : Command
+    data class Alarm(
+        val hour: Int,
+        val minute: Int,
+        val exact: Boolean,
+        val tomorrow: Boolean = false,
+        val weekday: DayOfWeek? = null,
+    ) : Command
+
+    /** "What reminders do I have?" */
+    data object ListReminders : Command
+
+    /** "Cancel the stretch reminder": only the ones with all of [topic]'s words; "cancel the alarm": [alarm]s. */
+    data class CancelReminder(val topic: String, val alarm: Boolean = false) : Command
 
     /** "Remind me to stretch every 45 minutes": a nudge, only while you are at the desk. */
     data class RemindEvery(val everyMs: Long, val text: String) : Command
@@ -65,8 +86,11 @@ sealed interface Command {
     /** "Louder" / "quieter": one step of the phone's media volume. */
     data class Volume(val up: Boolean) : Command
 
-    /** "Be quiet" / "you can talk": no chirps or spoken lines for Claude and small talk. Alarms still ring. */
-    data class Quiet(val on: Boolean) : Command
+    /**
+     * "Be quiet" / "you can talk": no chirps or spoken lines for Claude and small talk. Alarms still ring.
+     * "Quiet for an hour" lasts [forMs]; "quiet until morning" lasts [untilMorning]; plain "be quiet" until "you can talk".
+     */
+    data class Quiet(val on: Boolean, val forMs: Long? = null, val untilMorning: Boolean = false) : Command
 
     /** "Sing." */
     data object Sing : Command
@@ -87,6 +111,9 @@ sealed interface Command {
     /** "That's wrong": NODE's last answer was, and the server's search should know. */
     data object Wrong : Command
     data object Help : Command
+
+    /** "Gestures": how to touch it -- tap, hold, swipe, rub. */
+    data object Gestures : Command
 
     /** "Can you hear me?" -- a quick check that voice works. */
     data object Hello : Command
@@ -175,6 +202,8 @@ object Assistant {
         val tank: Tank? = null,
         /** Whether NODE answered a question a few minutes ago at most: what "that's wrong" would be about. */
         val answered: Boolean = false,
+        /** Everything waiting in the inbox before this command, soonest first. */
+        val upcoming: List<Inbox.Note> = emptyList(),
     ) {
         val nowMs: Long get() = now.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
     }
@@ -237,6 +266,7 @@ object Assistant {
     /** Requests NODE answers at once. Not small talk, which "and tell him good night" would turn into bedtime. */
     private fun splittable(c: Command) = when (c) {
         Command.Time, Command.Date, is Command.Timer, is Command.Focus, Command.CancelTimer, is Command.Remind,
+        Command.ListReminders, is Command.CancelReminder,
         is Command.RemindAt, is Command.Alarm, is Command.RemindEvery, is Command.Note, Command.ClaudeStatus,
         Command.SessionUsage, is Command.Calc, is Command.Convert, Command.StopwatchStart, Command.StopwatchRead,
         is Command.Volume, Command.Sing, Command.Coin, is Command.Dice, is Command.Pick -> true
@@ -292,12 +322,22 @@ object Assistant {
             Regex("""\b(speak|talk|use|switch to) english\b""").containsMatchIn(t) || t == "english" ||
                 (has("अंग्रेजी", "अङ्ग्रेजी", "इंग्लिस", "इङ्ग्लिस") && has("बोल")) -> Command.Language(Lang.EN)
 
+            // Before cancelling and reminding: "what reminders do I have" sets nothing.
+            (has("reminders", "alarms") && has("what", "which", "any", "list", "show", "my", "do i have")) ||
+                has("सम्झनाहरू", "के के सम्झना") -> Command.ListReminders
+
+            has("cancel", "stop", "clear", "delete", "remove") && has("alarm") -> Command.CancelReminder("", alarm = true)
+            // One reminder, named by its words; with no words left, everything, as before.
+            has("cancel", "stop", "clear", "delete", "remove") && has("reminder", "reminding", "nudge") && cancelTopic(t).isNotEmpty() ->
+                Command.CancelReminder(cancelTopic(t))
             (has("cancel", "stop", "clear") && has("timer", "focus", "pomodoro", "reminder")) ||
                 (has("रद्द", "बन्द", "रोक") && has("टाइमर", "फोकस")) -> Command.CancelTimer
 
             // Before the time and "wake up" below: with an hour, this is an alarm.
-            (has("alarm", "अलार्म", "alaram") || has("wake me", "उठाउ", "uthau")) && clock != null ->
-                Command.Alarm(clock!!.hour, clock!!.minute, clock!!.exact)
+            (has("alarm", "अलार्म", "alaram") || has("wake me", "उठाउ", "uthau")) && clock != null -> {
+                val day = dayIn(t)
+                Command.Alarm(clock!!.hour, clock!!.minute, clock!!.exact, day?.tomorrow == true, day?.weekday)
+            }
 
             // Online recognition often writes Nepali in English letters: "kati bajyo".
             has("remind", "सम्झाउ", "सम्झना", "याद दिला", "samjha", "samjhau", "yaad dila", "yad dila") -> remind(t)
@@ -338,7 +378,8 @@ object Assistant {
                 Command.Quiet(on = false)
             word("quiet", "silent", "mute", "shh", "chup") || has("चुप") ||
                 // Online recognition hears "quiet" as "quite"; only alone, so "quite late" stays itself.
-                Regex("""^(be |go |keep )?quite( mode| please| now)?$""").matches(t) -> Command.Quiet(on = true)
+                Regex("""^(be |go |keep )?quite( mode| please| now)?$""").matches(t) ->
+                Command.Quiet(on = true, forMs = duration(t), untilMorning = UNTIL_MORNING.containsMatchIn(t))
             has("sing", "a song", "गीत", "गाउ") -> Command.Sing
 
             has("coin", "heads or tails", "सिक्का") -> Command.Coin
@@ -369,6 +410,8 @@ object Assistant {
             has("thank", "good job", "well done", "good boy", "nice", "धन्यवाद", "धन्यबाद", "स्याबास",
                 "dhanyabad", "dhanyavad", "dhanyabaad", "dhanyavaad", "syabas", "shyabas") ->
                 Command.Thanks
+            // Before help: "help with gestures" wants these.
+            has("gesture", "how do i touch", "how to touch", "इशारा", "कसरी छुने") -> Command.Gestures
             has("help", "what can you do", "मद्दत", "के गर्न सक्छ") || word("madat", "maddat") -> Command.Help
             has("can you hear", "सुन्छौ", "सुनिरहेको") || word("test", "testing") -> Command.Hello
             has("address", "url", "ठेगाना") || Regex("""\bip\b""").containsMatchIn(t) -> Command.Address
@@ -672,14 +715,144 @@ object Assistant {
      * hour was said without am or pm, both readings are on offer and the
      * sooner one wins -- "remind me at five" in the morning means this evening.
      */
-    fun dueAt(now: LocalDateTime, hour: Int, minute: Int, exact: Boolean): LocalDateTime {
-        val hours = (if (exact) listOf(hour) else listOf(hour % 12, hour % 12 + 12)).sorted()
+    fun dueAt(
+        now: LocalDateTime,
+        hour: Int,
+        minute: Int,
+        exact: Boolean,
+        tomorrow: Boolean = false,
+        weekday: DayOfWeek? = null,
+        morning: Boolean = false,
+    ): LocalDateTime {
         val today = now.toLocalDate()
-        return hours.map { today.atTime(it, minute) }.firstOrNull { it.isAfter(now) }
-            ?: today.plusDays(1).atTime(hours.first(), minute)
+        if (!tomorrow && weekday == null) {
+            val hours = (if (exact) listOf(hour) else listOf(hour % 12, hour % 12 + 12)).sorted()
+            return hours.map { today.atTime(it, minute) }.firstOrNull { it.isAfter(now) }
+                ?: today.plusDays(1).atTime(hours.first(), minute)
+        }
+        // A day was named, so no reading is "sooner". Without am or pm an alarm
+        // is for the morning, and a reminder for the day: 7 to 11 am, 12 to 6 pm.
+        val h = when {
+            exact -> hour
+            morning -> hour % 12
+            hour % 12 in 0..6 -> hour % 12 + 12
+            else -> hour % 12
+        }
+        val date = when {
+            // Just past midnight, "tomorrow" still means the day about to start.
+            tomorrow -> if (now.hour < 4) today else today.plusDays(1)
+            else -> today.with(TemporalAdjusters.nextOrSame(weekday)).let { if (it.atTime(h, minute).isAfter(now)) it else it.plusWeeks(1) }
+        }
+        return date.atTime(h, minute)
     }
 
-    private fun remind(t: String): Command {
+    /** When [c] is due, as [dueAt] settles it. */
+    fun dueAt(now: LocalDateTime, c: Command.RemindAt) = dueAt(now, c.hour, c.minute, c.exact, c.tomorrow, c.weekday)
+
+    fun dueAt(now: LocalDateTime, c: Command.Alarm) =
+        dueAt(now, c.hour, c.minute, c.exact, c.tomorrow, c.weekday, morning = true)
+
+    /** "Tomorrow", "on Friday", "भोलि", "शुक्रबार" in a normalised sentence, with the words they were said in. */
+    internal data class Day(val tomorrow: Boolean, val weekday: DayOfWeek?, val phrase: String)
+
+    internal fun dayIn(t: String): Day? {
+        TOMORROW.find(t)?.let { return Day(true, null, it.value) }
+        WEEKDAY_EN.find(t)?.let { m -> return Day(false, DayOfWeek.valueOf(m.groupValues[2].uppercase(Locale.ROOT)), m.value) }
+        WEEKDAYS_NE.forEachIndexed { i, name ->
+            // Sunday first here; java.time counts Monday as 1 and Sunday as 7.
+            if (t.contains(name)) return Day(false, DayOfWeek.of(if (i == 0) 7 else i), name)
+        }
+        return null
+    }
+
+    private val TOMORROW = Regex("""\btomorrow( morning| afternoon| evening)?\b|भोलि|\bbholi\b""")
+    private val WEEKDAY_EN =
+        Regex("""\b((?:on |next |this )?)(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b""")
+
+    /** "cancel the stretch reminder" -> "stretch": what is left once the cancelling words are gone. */
+    private fun cancelTopic(t: String) = t.split(' ').filterNot { it in CANCEL_FILLER }.joinToString(" ")
+
+    private val CANCEL_FILLER = setOf(
+        "cancel", "stop", "clear", "delete", "remove", "the", "my", "a", "an", "that", "this", "please", "all",
+        "reminder", "reminders", "reminding", "me", "nudge", "nudges", "about", "to", "for", "timer", "timers", "and",
+    )
+
+    /** "tomorrow at 9:00 AM", "on Friday at 5:00 PM", "at 5:30 PM". */
+    internal fun whenEn(due: LocalDateTime, now: LocalDateTime): String {
+        val at = "at ${clockEn(due.hour, due.minute)}"
+        return when (ChronoUnit.DAYS.between(now.toLocalDate(), due.toLocalDate())) {
+            0L -> at
+            1L -> "tomorrow $at"
+            else -> "on ${due.dayOfWeek.getDisplayName(TextStyle.FULL, Locale.US)} $at"
+        }
+    }
+
+    /** "भोलि बिहान ९:००", "शुक्रबार बेलुका ५:००", "बेलुका ५:३०". */
+    internal fun whenNe(due: LocalDateTime, now: LocalDateTime): String {
+        val at = clockNe(due.hour, due.minute)
+        return when (ChronoUnit.DAYS.between(now.toLocalDate(), due.toLocalDate())) {
+            0L -> at
+            1L -> "भोलि $at"
+            else -> "${WEEKDAYS_NE[due.dayOfWeek.value % 7]} $at"
+        }
+    }
+
+    /** What is waiting, soonest first, for "what reminders do I have": not timers, which show in the corner. */
+    private fun upcoming(f: Facts) = f.upcoming.filter { it.kind != Inbox.Kind.TIMER && it.dueMs > f.nowMs }
+
+    private fun dueOf(n: Inbox.Note) = LocalDateTime.ofInstant(Instant.ofEpochMilli(n.dueMs), ZoneId.systemDefault())
+
+    private fun listEn(f: Facts): String {
+        val items = upcoming(f)
+        if (items.isEmpty()) return "You have no reminders."
+        val said = items.take(LIST_MAX).map { n ->
+            when {
+                n.repeatMs > 0 -> "${n.text}, every ${durationEn(n.repeatMs)}"
+                n.kind == Inbox.Kind.ALARM -> "an alarm ${whenEn(dueOf(n), f.now)}"
+                else -> "${n.text}, ${whenEn(dueOf(n), f.now)}"
+            }
+        } + listOfNotNull((items.size - LIST_MAX).takeIf { it > 0 }?.let { "and $it more" })
+        val count = if (items.size == 1) "one reminder" else "${items.size} reminders"
+        return "You have $count: ${said.joinToString("; ")}."
+    }
+
+    private fun listNe(f: Facts): String {
+        val items = upcoming(f)
+        if (items.isEmpty()) return "कुनै सम्झना छैन।"
+        val said = items.take(LIST_MAX).map { n ->
+            when {
+                n.repeatMs > 0 -> "हरेक ${durationNe(n.repeatMs)}मा ${n.text}"
+                n.kind == Inbox.Kind.ALARM -> "${whenNe(dueOf(n), f.now)} अलार्म"
+                else -> "${whenNe(dueOf(n), f.now)} ${n.text}"
+            }
+        } + listOfNotNull((items.size - LIST_MAX).takeIf { it > 0 }?.let { "अरू ${Bs.neDigits(it)}" })
+        return "${Bs.neDigits(items.size)} सम्झना: ${said.joinToString("; ")}।"
+    }
+
+    private const val LIST_MAX = 3
+
+    /** The reminders [c] would cancel, as [Inbox.cancel] will. */
+    private fun cancelled(c: Command.CancelReminder, f: Facts) = f.upcoming.filter { Inbox.matches(it, c.topic, c.alarm) }
+
+    private fun remind(said: String): Command {
+        val day = dayIn(said)
+        val t = day?.let { said.replace(it.phrase, " ").replace(Regex("""\s+"""), " ").trim() } ?: said
+        if (day != null && !Regex("""\bevery\b""").containsMatchIn(t)) {
+            // "Tomorrow evening at 7" is 7 pm, "Friday morning at 8" 8 am.
+            val clock = clockIn(t)?.let { c ->
+                when {
+                    c.exact -> c
+                    Regex("""\b(afternoon|evening|night)\b""").containsMatchIn(said) -> c.copy(hour = c.hour % 12 + 12, exact = true)
+                    Regex("""\bmorning\b""").containsMatchIn(said) -> c.copy(hour = c.hour % 12, exact = true)
+                    else -> c
+                }
+            }
+            // A day and no hour: the morning of that day.
+            return Command.RemindAt(
+                clock?.hour ?: DEFAULT_HOUR, clock?.minute ?: 0, clock?.exact ?: true,
+                remindText(clock?.let { t.replace(it.phrase, " ") } ?: t), day.tomorrow, day.weekday,
+            )
+        }
         if (Regex("""\bevery\b""").containsMatchIn(t) || t.contains("हरेक") || t.contains("harek")) {
             // "every hour" names no number, so a bare unit counts as one of it.
             val every = duration(t) ?: t.split(' ').firstNotNullOfOrNull(::unitOf)
@@ -692,6 +865,61 @@ object Assistant {
         val text = remindText(t)
         return if (ms == null) Command.Note(text) else Command.Remind(ms, text)
     }
+
+    private const val DEFAULT_HOUR = 9
+
+    /**
+     * The phrase in [phrases] that [heard] looks most like, letter by letter, or
+     * null when none is close: "flip a coyne" -> "flip a coin". Similarity is
+     * the share of three-letter runs the two have in common (Dice's coefficient).
+     */
+    fun nearest(heard: String, phrases: List<String>): String? {
+        val h = trigrams(normalise(heard))
+        if (h.isEmpty()) return null
+        return phrases.map { it to dice(h, trigrams(normalise(it))) }
+            .filter { it.second >= NEAR_ENOUGH }.maxByOrNull { it.second }?.first
+    }
+
+    private fun trigrams(t: String): Set<String> = " $t ".windowed(3).toSet()
+
+    private fun dice(a: Set<String>, b: Set<String>) = 2.0 * a.intersect(b).size / (a.size + b.size)
+
+    private const val NEAR_ENOUGH = 0.5
+
+    /** What to suggest when a sentence is not understood: one of each thing NODE does, in that language. */
+    fun suggestions(lang: Lang): List<String> = if (lang == Lang.NE) SUGGEST_NE else (Rephraser.COMMANDS + SUGGEST_EN).distinct()
+
+    private val SUGGEST_EN = listOf("what's the weather", "what's the news", "roll a dice", "hello")
+    private val SUGGEST_NE = listOf(
+        "कति बज्यो", "आज कति गते", "पाँच मिनेटको टाइमर", "फोकस", "टाइमर रद्द गर", "नोट दूध किन्नु", "सिक्का उफार",
+        "पासा", "स्टपवाच", "ठूलो स्वर", "बिस्तारै", "सुत", "उठ", "चुप", "मद्दत", "समाचार", "भोलि मौसम कस्तो छ",
+        "माछालाई खाना दिएँ", "माछा कस्तो छ", "नमस्ते", "सम्झनाहरू", "अंग्रेजीमा बोल", "इशारा",
+    )
+
+    /** "I heard ... Did you mean ...?" -- what was heard, so a misheard word shows, and the nearest thing NODE does. */
+    fun didntCatch(heard: String, suggestion: String?, lang: Lang): String {
+        val said = Inbox.clean(heard, HEARD_CHARS) ?: ""
+        return when {
+            lang == Lang.NE && suggestion != null -> "मैले \"$said\" सुनें। \"$suggestion\" भन्न खोज्नुभएको?"
+            lang == Lang.NE -> "मैले \"$said\" सुनें, तर बुझिनँ। मद्दत भन्नुहोस्।"
+            suggestion != null -> "I heard \"$said\". Did you mean \"$suggestion\"?"
+            else -> "I heard \"$said\", but I don't know that one. Say help for ideas."
+        }
+    }
+
+    private const val HEARD_CHARS = 60
+
+    private val UNTIL_MORNING = Regex("""\b(until|till|til) (the )?morning\b|\b(tonight|for the night|overnight)\b|बिहानसम्म|आज राति""")
+
+    /** When "quiet for an hour" or "quiet until morning" ends, or null for plain "be quiet": until told. */
+    fun quietUntil(now: LocalDateTime, c: Command.Quiet): LocalDateTime? = when {
+        !c.on -> now
+        c.forMs != null -> now.plusNanos(c.forMs * 1_000_000)
+        c.untilMorning -> dueAt(now, MORNING_HOUR, 0, exact = true)
+        else -> null
+    }
+
+    private const val MORNING_HOUR = 7
 
     /** What is left of a reminder once the reminding words and the time are taken out. */
     private fun remindText(t: String): String = if (langOf(t) == Lang.NE) {
@@ -913,6 +1141,28 @@ object Assistant {
             .replace(Regex("""\s+"""), " ")
             .trim()
 
+    /**
+     * While Claude waits on a permission: true for "allow", false for "deny",
+     * null for anything else. The whole sentence must be the answer, so
+     * "yes" inside a longer sentence never approves a command.
+     */
+    fun allowOrDeny(heard: String): Boolean? {
+        val t = normalise(heard)
+        return when {
+            ALLOW.matches(t) -> true
+            DENY.matches(t) -> false
+            else -> null
+        }
+    }
+
+    fun claudeAnswered(allow: Boolean, lang: Lang): String = when (lang) {
+        Lang.EN -> if (allow) "Allowed." else "Denied."
+        Lang.NE -> if (allow) "अनुमति दिएँ।" else "रोकें।"
+    }
+
+    private val ALLOW = Regex("""^(yes|yeah|yep|allow|approve|go ahead|do it)( (allow|it|that|please|go ahead|do it))*$|^(हो|गर|अनुमति दिन्छु)$""")
+    private val DENY = Regex("""^(no|nope|deny|don't|dont|do not|reject|stop|cancel)( (deny|it|that|don't|do it|please))*$|^(होइन|नगर|पर्दैन|नाई)$""")
+
     // -- answering --------------------------------------------------------
 
     private fun replyEn(c: Command, f: Facts): String = when (c) {
@@ -926,10 +1176,20 @@ object Assistant {
             ?: "For how long? Say, for example, timer five minutes."
         is Command.Focus -> "Focus for ${durationEn(c.ms)}. I'll tell you when to take a break."
         Command.CancelTimer -> if (f.timerRunning) "Cancelled." else "There's nothing to cancel."
+        Command.ListReminders -> listEn(f)
+        is Command.CancelReminder -> {
+            val gone = cancelled(c, f)
+            when {
+                gone.isEmpty() && c.alarm -> "There's no alarm set."
+                gone.isEmpty() -> "I couldn't find a reminder about ${c.topic}."
+                c.alarm -> if (gone.size == 1) "Alarm cancelled." else "${gone.size} alarms cancelled."
+                else -> "Cancelled: ${gone.joinToString("; ") { it.text }}."
+            }
+        }
         is Command.Remind -> "OK. In ${durationEn(c.ms)}, I'll remind you: ${c.text}."
-        is Command.RemindAt -> "OK. At ${clockEn(dueAt(f.now, c.hour, c.minute, c.exact).hour, c.minute)}, " +
+        is Command.RemindAt -> "OK. ${whenEn(dueAt(f.now, c), f.now).replaceFirstChar { it.uppercase() }}, " +
             "I'll remind you: ${c.text}."
-        is Command.Alarm -> "Alarm set for ${clockEn(dueAt(f.now, c.hour, c.minute, c.exact).hour, c.minute)}. " +
+        is Command.Alarm -> "Alarm set for ${whenEn(dueAt(f.now, c), f.now).removePrefix("at ")}. " +
             "Tap me to turn it off."
         is Command.RemindEvery -> "OK. Every ${durationEn(c.everyMs)} while you're here: ${c.text}."
         is Command.Note -> if (c.text.isBlank()) "What should I note?" else "Noted: ${c.text}."
@@ -953,7 +1213,12 @@ object Assistant {
         Command.StopwatchStart -> "Stopwatch started. Ask me how long."
         Command.StopwatchRead -> f.stopwatchMs?.let { "${durationEn(it)}." } ?: "No stopwatch is running."
         is Command.Volume -> if (c.up) "Louder." else "Quieter."
-        is Command.Quiet -> if (c.on) "Quiet mode." else "I'll talk again."
+        is Command.Quiet -> when {
+            !c.on -> "I'll talk again."
+            c.forMs != null -> "Quiet for ${durationEn(c.forMs)}."
+            c.untilMorning -> "Quiet until ${clockEn(MORNING_HOUR, 0)}."
+            else -> "Quiet mode."
+        }
         Command.Sing -> "La la la!"
         Command.Coin -> if (f.random.nextBoolean()) "Heads." else "Tails."
         is Command.Dice -> "You rolled a ${roll(c, f.random)}."
@@ -963,11 +1228,10 @@ object Assistant {
         Command.Dismiss -> if (f.noteDue) "Dismissed." else "There's nothing to dismiss."
         Command.Thanks -> "You're welcome!"
         Command.Wrong -> if (f.answered) "Sorry about that. I've noted it." else "I haven't answered anything just now."
-        Command.Help -> "Ask me the time or the date, set a timer, a focus session or an alarm, " +
-            "ask me to remind you at five or every hour, take a note, or ask what Claude is doing " +
-            "and how much of your session is left. I can read the news, tell you the weather, do sums, convert units, flip a coin, " +
-            "spell a word, and tell you my address. Say go to sleep to close my eyes, " +
-            "or speak Nepali to switch. Or just say hi."
+        Command.Help -> "Try: what time is it, set a timer for 5 minutes, remind me tomorrow at 9 to call mom, " +
+            "or what's the weather. Say gestures for touch. My page has the full list."
+        Command.Gestures -> "Tap me or wave to talk. Hold a finger on me for your tasks and my address. " +
+            "Swipe sideways for hand tracking, up or down to hide the corners. Rub back and forth to pet me."
         Command.Address -> f.address?.let { "My address is $it" } ?: "I'm not on Wi-Fi."
         is Command.Language -> if (c.lang == Lang.NE) "अब म नेपालीमा बोल्छु।" else "OK, I'll speak English."
         Command.Hello -> "I can hear you!"
@@ -1014,9 +1278,11 @@ object Assistant {
         Command.CancelTimer -> if (f.timerRunning) "रद्द गरेँ।" else "रद्द गर्नुपर्ने केही छैन।"
         is Command.Remind -> "हुन्छ, ${durationNe(c.ms)}पछि सम्झाउँछु: ${c.text}।"
         is Command.RemindAt ->
-            "हुन्छ, ${clockNe(dueAt(f.now, c.hour, c.minute, c.exact).hour, c.minute)} बजे सम्झाउँछु: ${c.text}।"
+            "हुन्छ, ${whenNe(dueAt(f.now, c), f.now)} बजे सम्झाउँछु: ${c.text}।"
         is Command.Alarm ->
-            "${clockNe(dueAt(f.now, c.hour, c.minute, c.exact).hour, c.minute)} बजे उठाउँछु। बन्द गर्न छुनुहोस्।"
+            "${whenNe(dueAt(f.now, c), f.now)} बजे उठाउँछु। बन्द गर्न छुनुहोस्।"
+        Command.ListReminders -> listNe(f)
+        is Command.CancelReminder -> if (cancelled(c, f).isEmpty()) "त्यस्तो सम्झना भेटिनँ।" else "रद्द गरेँ।"
         is Command.RemindEvery -> "हुन्छ, तपाईं यहाँ हुँदा हरेक ${durationNe(c.everyMs)}मा सम्झाउँछु: ${c.text}।"
         is Command.Note -> if (c.text.isBlank()) "के नोट गरूँ?" else "नोट गरेँ: ${c.text}।"
         Command.ClaudeStatus -> when (f.claude?.state) {
@@ -1039,7 +1305,12 @@ object Assistant {
         Command.StopwatchStart -> "स्टपवाच सुरु भयो। कति भयो भनेर सोध्नुहोस्।"
         Command.StopwatchRead -> f.stopwatchMs?.let { "${durationNe(it)} भयो।" } ?: "स्टपवाच चलिरहेको छैन।"
         is Command.Volume -> if (c.up) "ठूलो स्वरमा।" else "बिस्तारै।"
-        is Command.Quiet -> if (c.on) "चुप लागें।" else "फेरि बोल्छु।"
+        is Command.Quiet -> when {
+            !c.on -> "फेरि बोल्छु।"
+            c.forMs != null -> "${durationNe(c.forMs)} चुप लाग्छु।"
+            c.untilMorning -> "${clockNe(MORNING_HOUR, 0)} बजेसम्म चुप लाग्छु।"
+            else -> "चुप लागें।"
+        }
         Command.Sing -> "ला ला ला!"
         Command.Coin -> if (f.random.nextBoolean()) "चित।" else "पट।"
         is Command.Dice -> "${Bs.neDigits(roll(c, f.random))} आयो।"
@@ -1049,8 +1320,9 @@ object Assistant {
         Command.Dismiss -> if (f.noteDue) "हटाएँ।" else "हटाउनुपर्ने केही छैन।"
         Command.Thanks -> "स्वागत छ!"
         Command.Wrong -> if (f.answered) "माफ गर्नुहोस्, गलत भयो। टिपें।" else "मैले भर्खरै केही जवाफ दिएको छैन।"
-        Command.Help -> "मलाई समय, मिति, टाइमर, फोकस, अलार्म, सम्झना, नोट, वा Claude के गर्दैछ भनेर सोध्न सक्नुहुन्छ। " +
-            "हिसाब, नाप रूपान्तरण, सिक्का, र ठेगाना पनि भन्छु। सुत्न भन्नुहोस्, वा अंग्रेजीमा बोल्न लगाउनुहोस्। नमस्ते पनि भन्न सक्नुहुन्छ।"
+        Command.Help -> "जस्तै: कति बज्यो, पाँच मिनेटको टाइमर, भोलि मौसम कस्तो छ। छुने तरिका सुन्न इशारा भन्नुहोस्। पूरा सूची मेरो पेजमा छ।"
+        Command.Gestures -> "बोल्न छुनुहोस् वा हात हल्लाउनुहोस्। काम र ठेगाना हेर्न औंलाले थिचिराख्नुहोस्। " +
+            "हात पहिचान गर्न दायाँबायाँ, कुनाका अंक लुकाउन माथितल स्वाइप गर्नुहोस्। माया गर्न औंलाले मुसार्नुहोस्।"
         Command.Address -> f.address?.let { "मेरो ठेगाना: $it" } ?: "म Wi-Fi मा छैन।"
         is Command.Language -> if (c.lang == Lang.NE) "अब म नेपालीमा बोल्छु।" else "OK, I'll speak English."
         Command.Hello -> "सुनें!"
