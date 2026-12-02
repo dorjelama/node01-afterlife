@@ -56,6 +56,10 @@ MEMORY = os.path.join(HOME, "memory.json")
 SHEET = os.path.join(HOME, "care-sheet.md")
 # Every thumbs up or down, one JSON line each: the answers to look into, and new questions for search-eval.
 FEEDBACK = os.path.join(HOME, "feedback.jsonl")
+# The thumbs down already looked at, by key; and when NODE last reminded the owner of the rest.
+REVIEWED = os.path.join(HOME, "reviewed.json")
+REMINDED = os.path.join(HOME, "review-reminded")
+REMIND_EVERY_S = 7 * 24 * 3600
 KEY_FILE = os.path.join(HOME, "key")
 PID_FILE = os.path.join(HOME, "pid")
 NODE_CONFIG = os.path.expanduser("~/.config/node-collect")
@@ -871,23 +875,74 @@ def doubted_hosts(lines=None):
     Sites the owner has marked wrong at least twice more than right: their results go after the others'. Only an
     answer's latest vote counts, so a vote changed or taken back is changed or taken back here too.
     """
+    net = {}
+    for f in latest_votes(lines).values():
+        if f.get("good") is None:
+            continue
+        for h in set(f.get("hosts") or []):
+            net[h] = net.get(h, 0) + (1 if f["good"] else -1)
+    return {h for h, n in net.items() if n <= -2}
+
+
+def latest_votes(lines=None):
+    """Each answer's latest vote, by "chat:n": a vote changed or taken back replaces the one before."""
     if lines is None:
         lines = read_text(FEEDBACK).splitlines()
-    # shortcut: reads the whole log each search; fine for thousands of lines, a running count past that.
+    # shortcut: reads the whole log each time; fine for thousands of lines, a running count past that.
     latest = {}
     for i, line in enumerate(lines):
         try:
             f = json.loads(line)
         except ValueError:
             continue
-        latest[(f.get("chat"), f.get("n", f"line {i}"))] = f
-    net = {}
-    for f in latest.values():
-        if f.get("good") is None:
-            continue
-        for h in set(f.get("hosts") or []):
-            net[h] = net.get(h, 0) + (1 if f["good"] else -1)
-    return {h for h, n in net.items() if n <= -2}
+        latest[f"{f.get('chat')}:{f.get('n', f'line {i}')}"] = f
+    return latest
+
+
+def to_review(lines=None):
+    """The answers still marked wrong that the owner has not looked at yet, newest first, each with its key."""
+    try:
+        done = set(json.loads(read_text(REVIEWED) or "[]"))
+    except ValueError:
+        done = set()
+    left = [dict(f, key=k) for k, f in latest_votes(lines).items() if f.get("good") is False and k not in done]
+    return sorted(left, key=lambda f: f.get("at", ""), reverse=True)
+
+
+def reviewed(key):
+    """The answer at [key] looked at: off the list. Hold [LOCK]."""
+    try:
+        done = json.loads(read_text(REVIEWED) or "[]")
+    except ValueError:
+        done = []
+    if key not in done:
+        os.makedirs(HOME, exist_ok=True)
+        write_json(REVIEWED, done + [key])
+
+
+def reminder_due(waiting, last_s, now_s, hour):
+    """Whether NODE should remind the owner of [waiting] answers marked wrong: weekly at most, in the day."""
+    return waiting > 0 and now_s - last_s >= REMIND_EVERY_S and 9 <= hour < 20
+
+
+def remind():
+    """Once an hour: a note on NODE, if answers marked wrong wait and the last reminder was a week ago."""
+    while True:
+        time.sleep(3600)
+        try:
+            waiting = len(to_review())
+            last = float(read_text(REMINDED).strip() or 0)
+            base = phone_base()
+            if not base or not reminder_due(waiting, last, time.time(), datetime.now().hour):
+                continue
+            text = f"{waiting} answer{'s' if waiting > 1 else ''} marked wrong to look at: the chat, To review"
+            body = urllib.parse.urlencode({"text": text, "in": 0}).encode()
+            with urllib.request.urlopen(base + "note", body, timeout=10) as r:
+                if 200 <= r.status < 300:  # the phone answers 204
+                    with open(REMINDED, "w") as f:
+                        f.write(str(time.time()))
+        except Exception:
+            pass
 
 
 def retry_base(messages, text, again):
@@ -1103,6 +1158,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, json.dumps(tank_status(fetch_tank(), int(time.time() * 1000))).encode())
         if rest == "api/sheet":
             return self.reply(200, json.dumps({"text": read_text(SHEET)}).encode())
+        if rest == "api/review":
+            return self.reply(200, json.dumps(to_review()[:100]).encode())
         return self.reply(404, b"not found\n", "text/plain")
 
     def do_POST(self):
@@ -1156,6 +1213,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, json.dumps(remember([text], "you") if text else []).encode())
         if rest == "api/memory/edit":
             edit_fact(str(data.get("id", "")), str(data.get("text", "")).strip())
+            return self.reply(200, b"{}")
+        if rest == "api/review/done":
+            with LOCK:
+                reviewed(str(data.get("key", ""))[:200])
             return self.reply(200, b"{}")
         if rest == "api/wrong":
             q = str(data.get("q", "")).strip()[:300]
@@ -1212,6 +1273,7 @@ def main():
     # So a restart can stop exactly this process, and nothing else that happens to match its name.
     with open(PID_FILE, "w") as f:
         f.write(str(os.getpid()))
+    threading.Thread(target=remind, name="remind", daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     print(f"Chat on http://<this server>:{PORT}/{KEY}/", flush=True)
     server.serve_forever()

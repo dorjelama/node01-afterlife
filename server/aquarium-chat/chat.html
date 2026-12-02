@@ -196,6 +196,13 @@
   .dlg-head h2 { margin: 0; font-size: 18px; }
   .dlg-body { padding: 0 20px 20px; }
   .dlg-body p { color: var(--dim); font-size: 14px; margin: 0 0 14px; }
+  .row-btn .count { margin-left: auto; min-width: 20px; padding: 0 6px; border-radius: 10px; background: var(--accent); color: #fff; font-size: 12px; line-height: 20px; text-align: center; }
+  #reviews { list-style: none; margin: 0; padding: 0; max-height: 60dvh; overflow-y: auto; }
+  #reviews li { padding: 10px 0; border-bottom: 1px solid var(--line); }
+  #reviews .q { font-weight: 600; }
+  #reviews .why { color: var(--dim); font-size: 13px; margin: 2px 0 6px; }
+  #reviews .said { font-size: 14px; white-space: pre-wrap; max-height: 7.5em; overflow: hidden; }
+  #reviews .dlg-row { margin-top: 6px; justify-content: flex-end; }
   #facts { list-style: none; margin: 0 0 12px; padding: 0; max-height: 45dvh; overflow-y: auto; }
   #facts li { display: flex; gap: 6px; align-items: center; padding: 4px 0; border-bottom: 1px solid var(--line); }
   #facts input, #new-fact { flex: 1; min-width: 0; padding: 8px 10px; border: 1px solid transparent; border-radius: 8px; background: transparent; }
@@ -275,6 +282,7 @@
         <svg class="icon"><use href="#i-drop"/></svg>
         <div><strong>Your tank</strong><span id="tank-line"></span></div>
       </div>
+      <button type="button" class="row-btn" id="open-review" hidden><svg class="icon"><use href="#i-thumb-down"/></svg>To review<span class="count" id="review-count"></span></button>
       <button type="button" class="row-btn" id="open-memory"><svg class="icon"><use href="#i-memory"/></svg>Memory</button>
       <button type="button" class="row-btn" id="open-sheet"><svg class="icon"><use href="#i-sheet"/></svg>Care sheet</button>
       <button type="button" class="row-btn" id="theme"><svg class="icon"><use href="#i-theme"/></svg><span id="theme-name">Theme: system</span></button>
@@ -322,6 +330,14 @@
     <p>Lasting facts about you and your tank, picked from what you say or added here. Every answer uses them; edit or delete any that are wrong.</p>
     <ul id="facts"></ul>
     <div class="dlg-row"><label class="sr" for="new-fact">New fact</label><input id="new-fact" maxlength="200" placeholder="The heater is set to 26 °C."><button type="button" class="btn primary" id="add-fact">Add</button></div>
+  </div>
+</dialog>
+
+<dialog id="review" aria-labelledby="review-title">
+  <div class="dlg-head"><h2 id="review-title">To review</h2><button type="button" class="iconbtn" data-close aria-label="Close"><svg class="icon"><use href="#i-x"/></svg></button></div>
+  <div class="dlg-body">
+    <p>Answers marked wrong, here and to NODE. For each, fix the cause, then press Done: a paragraph in <code>fishkeeping.md</code>, a site in <code>chat.py</code>'s lists, or the question with its right answer in <code>search-eval/questions.jsonl</code>. If the search was fine and the model wasn't, <b>Think harder</b> is the fix.</p>
+    <ul id="reviews"></ul>
   </div>
 </dialog>
 
@@ -582,10 +598,10 @@ function fillActions(b, q, reply, tier, searched, feedback) {
     const t = iconBtn('thumb-' + dir, label, async () => {
       const on = t.getAttribute('aria-pressed') !== 'true';
       const n = [...log.querySelectorAll('.turn.bot')].indexOf(b.t);
-      const r = await api('api/feedback', { id: chatId, n, good: on ? good : null });
-      if (!r.ok) return toast('Could not save that');
+      try { await api('api/feedback', { id: chatId, n, good: on ? good : null }); } catch (e) { return toast('Could not save that'); }
       for (const x of thumbs) x.setAttribute('aria-pressed', String(on && x === t));
       if (on) toast(good ? 'Thanks' : 'Noted. Sites behind wrong answers count for less');
+      if (!good) loadReviews();
     });
     t.setAttribute('aria-pressed', String(feedback === dir));
     return t;
@@ -935,6 +951,35 @@ async function loadFacts() {
   }) : [el('li', null, 'Nothing remembered yet.')]));
 }
 $('open-memory').onclick = () => { loadFacts(); $('memory').showModal(); };
+
+// -- answers marked wrong, to look at ---------------------------------------------------------------------------------------------
+async function loadReviews() {
+  const list = await api('api/review').catch(() => []);
+  $('open-review').hidden = !list.length;
+  $('review-count').textContent = list.length;
+  $('reviews').replaceChildren(...(list.length ? list.map((f) => {
+    const li = el('li');
+    const where = f.chat === 'phone' ? 'Said to NODE' : 'In the chat';
+    const searched = f.query ? ` · searched “${f.query}”` : '';
+    const sites = f.hosts && f.hosts.length ? ' · ' + f.hosts.map((h) => h.replace(/^www\./, '')).join(', ') : ' · no web sites';
+    const row = el('div', 'dlg-row');
+    if (f.chat && f.chat !== 'phone') {
+      const open = el('button', 'btn', 'Open chat');
+      open.type = 'button';
+      open.onclick = () => { $('review').close(); location.hash = 'c=' + f.chat; openChat(f.chat); };
+      row.append(open);
+    }
+    const done = el('button', 'btn primary', 'Done');
+    done.type = 'button';
+    done.onclick = async () => { await api('api/review/done', { key: f.key }); loadReviews(); };
+    row.append(done);
+    li.append(el('div', 'q', f.q || '(no question)'), el('div', 'why', `${where}, ${(f.at || '').replace('T', ' ')}${searched}${sites}`),
+      el('div', 'said', f.answer || ''), row);
+    return li;
+  }) : [el('li', null, 'Nothing left to look at.')]));
+}
+$('open-review').onclick = () => { loadReviews(); $('review').showModal(); };
+loadReviews();
 $('add-fact').onclick = async () => {
   const input = $('new-fact');
   if (!input.value.trim()) return;

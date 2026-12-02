@@ -85,7 +85,7 @@ have. The phone's own page shows this block with your address filled in, and cop
 {
   "hooks": {
     "UserPromptSubmit":  [{ "hooks": [{ "type": "command", "async": true, "command": "curl.exe -s -m 2 -H Content-Type:application/json --data-binary '@-' http://192.168.1.50:8081/k7m2x9qa4c/claude" }] }],
-    "PermissionRequest": [{ "hooks": [{ "type": "command", "async": true, "command": "curl.exe -s -m 2 -H Content-Type:application/json --data-binary '@-' http://192.168.1.50:8081/k7m2x9qa4c/claude" }] }],
+    "PermissionRequest": [{ "hooks": [{ "type": "command", "timeout": 70, "command": "curl.exe -s --connect-timeout 2 -m 60 -H Content-Type:application/json --data-binary '@-' http://192.168.1.50:8081/k7m2x9qa4c/claude/ask" }] }],
     "Notification":      [{ "hooks": [{ "type": "command", "async": true, "command": "curl.exe -s -m 2 -H Content-Type:application/json --data-binary '@-' http://192.168.1.50:8081/k7m2x9qa4c/claude" }] }],
     "PostToolUse":       [{ "hooks": [{ "type": "command", "async": true, "command": "curl.exe -s -m 2 -H Content-Type:application/json --data-binary '@-' http://192.168.1.50:8081/k7m2x9qa4c/claude" }] }],
     "PostToolUseFailure":[{ "hooks": [{ "type": "command", "async": true, "command": "curl.exe -s -m 2 -H Content-Type:application/json --data-binary '@-' http://192.168.1.50:8081/k7m2x9qa4c/claude" }] }],
@@ -95,8 +95,13 @@ have. The phone's own page shows this block with your address filled in, and cop
 }
 ```
 
-- Every hook runs **in the background** and curl gives up after 2 seconds, so a phone that is
-  asleep, away or switched off never slows Claude down.
+- Every hook but one runs **in the background** and curl gives up after 2 seconds, so a phone
+  that is asleep, away or switched off never slows Claude down.
+- **Answer Claude from NODE.** `PermissionRequest` waits: NODE reads out what Claude wants,
+  and you tap, wait for the blip and say **"allow"** (or "yes", "go ahead") or **"deny"** (or
+  "no", "don't") — the whole sentence, nothing else. It allows that one call only, never
+  "always". No answer in 50 seconds, an answer at the PC first, or a phone that is off (curl
+  gives up connecting after 2 seconds), and Claude asks on the PC as it always did.
 - `PermissionRequest` and the `permission_prompt`, `elicitation_dialog` and
   `agent_needs_input` notifications mean **needs you**. The next `PostToolUse` — Claude
   carrying on after you approve — clears it. `Stop` means **done**. `SessionEnd` forgets the
@@ -136,6 +141,7 @@ with or without "Hey Buddy", is still in the code, switched off: `WAKE` in `Node
 | "What's 17 times 23?" / "15% of 2400" | "१० जोड ५" | Two numbers and one operator — plus, minus, times, divided by, percent of |
 | "10 km in miles" / "70 kilos in pounds" | "२० डिग्री फरेनहाइटमा" | km↔miles, kg↔pounds, °C↔°F, and Nepali↔Indian rupees at the fixed 1.6 peg. Whole numbers |
 | "What is Claude doing?" | "Claude के गर्दैछ?" | Working, needs you, or done — and where |
+| "Allow" / "Deny" | "हो" / "होइन" | Only while Claude waits on a permission: answers it, for that one call. See [Claude Code](#claude-code) |
 | "How much of my session is left?" | "सेसन कति बाँकी छ?" | The 5-hour window: the percentage used, and when it resets |
 | "Go to sleep" / "Wake up" | "सुत" / "उठ" | Eyes closed and dim until a tap; alerts still wake it |
 | "Speak Nepali" / "English" | "नेपालीमा बोल" / "अंग्रेजीमा बोल" | Which language it listens for first |
@@ -495,8 +501,9 @@ HTTP, for your own network only. Chats, memory, the care sheet and its pid live 
 
 **Looking after search**, now and then:
 
-- **Read the 👎s**, say once a month: `grep '"good": false' ~/aquarium-chat/feedback.jsonl`. Each
-  has the question, the search it became, the sites and the answer. Then fix the cause: a wrong
+- **Look at the 👎s** under **To review** in the chat's sidebar, shown while any wait; NODE puts up
+  a note about them once a week, in the day, until they are done. Each has the question, the
+  search it became, the sites and the answer, with **Open chat** and **Done**. Fix the cause: a wrong
   or missing paragraph in `fishkeeping.md`; a site for `SKIP_HOSTS` or `TRUSTED_HOSTS` in
   `chat.py`; or the question itself, with the answer you expect, added to
   `server/search-eval/questions.jsonl`, so `run.py` checks it from then on. A 👎 that was the

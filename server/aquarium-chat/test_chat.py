@@ -237,12 +237,29 @@ class Improvements(unittest.TestCase):
 
 class Feedback(unittest.TestCase):
     def setUp(self):
-        self.saved = chat.FEEDBACK, chat.HOME
+        self.saved = chat.FEEDBACK, chat.HOME, chat.REVIEWED
         chat.HOME = tempfile.mkdtemp()
         chat.FEEDBACK = os.path.join(chat.HOME, "feedback.jsonl")
+        chat.REVIEWED = os.path.join(chat.HOME, "reviewed.json")
 
     def tearDown(self):
-        chat.FEEDBACK, chat.HOME = self.saved
+        chat.FEEDBACK, chat.HOME, chat.REVIEWED = self.saved
+
+    def test_wrong_answers_wait_until_looked_at(self):
+        vote = lambda chat_id, n, good, at: json.dumps({"chat": chat_id, "n": n, "good": good, "at": at, "q": f"q{n}"})
+        lines = [vote("a", 0, False, "2026-12-01"), vote("a", 1, False, "2026-12-02"), vote("a", 1, None, "2026-12-02"),
+                 vote("b", 0, True, "2026-12-02"), vote("phone", "17.5", False, "2026-12-03")]
+        self.assertEqual(["phone:17.5", "a:0"], [f["key"] for f in chat.to_review(lines)], "newest first; taken back or good: not")
+        chat.reviewed("a:0")
+        chat.reviewed("a:0")
+        self.assertEqual(["phone:17.5"], [f["key"] for f in chat.to_review(lines)])
+
+    def test_reminded_weekly_in_the_day(self):
+        week, now = chat.REMIND_EVERY_S, 10 * chat.REMIND_EVERY_S
+        self.assertTrue(chat.reminder_due(2, 0, now, 10))
+        self.assertFalse(chat.reminder_due(0, 0, now, 10), "nothing waiting")
+        self.assertFalse(chat.reminder_due(2, now - week + 60, now, 10), "reminded this week")
+        self.assertFalse(chat.reminder_due(2, 0, now, 22), "not at night")
 
     def test_a_thumb_is_kept_and_logged(self):
         c = {"id": "abc", "messages": [
