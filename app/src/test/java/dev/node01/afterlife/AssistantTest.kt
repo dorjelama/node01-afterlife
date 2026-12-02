@@ -865,4 +865,25 @@ class AssistantTest {
         assertTrue(Assistant.reply(Command.Help, Lang.EN, f).contains("Say gestures"))
         for (word in listOf("Tap", "Hold", "Swipe", "Rub")) assertTrue(word, Assistant.reply(Command.Gestures, Lang.EN, f).contains(word))
     }
+
+    @Test
+    fun answersToPookie() {
+        assertEquals("hi", Assistant.unnamed("hi pookiee"))
+        assertEquals("when is barcelona next match", Assistant.unnamed("when is barcelona next match pookie"))
+        assertEquals("what time is it?", Assistant.unnamed("Pookie, what time is it?"))
+        assertEquals("hello", Assistant.unnamed("Pookie"))
+        assertEquals("hello", Assistant.unnamed("pooky!"))
+        assertEquals("when is the match?", Assistant.unnamed("when is the match, Pookie?"))
+        assertEquals("नमस्ते", Assistant.unnamed("पुकी"))
+        assertEquals("कति बज्यो", Assistant.unnamed("पुकी कति बज्यो"))
+        // Not a word that only starts like it, and not a different word.
+        assertEquals("call the bookie", Assistant.unnamed("call the bookie"))
+        assertEquals("pookies are cute", Assistant.unnamed("pookies are cute"))
+
+        assertEquals(Command.Greet(Greeting.HELLO), parse(Assistant.unnamed("hi pookiee")))
+        assertEquals(Command.Unknown, parse(Assistant.unnamed("when is barcelona next match pookie")))
+        assertEquals("", Assistant.wake("hey pookie"))
+        assertEquals("what time is it", Assistant.wake("hey pookie what time is it"))
+        assertEquals("I'm Pookie, your desk buddy.", Assistant.reply(Command.Greet(Greeting.NAME), Lang.EN, facts(thursday10am)))
+    }
 }

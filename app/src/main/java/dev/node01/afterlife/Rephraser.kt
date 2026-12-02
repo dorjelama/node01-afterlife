@@ -244,7 +244,7 @@ class Rephraser(private val server: String = SERVER, private val model: String =
         // "Reply UNKNOWN if they do not answer it" was taken too far: it said UNKNOWN to the moon's
         // distance with the distance in the notes, and to "what's your favourite colour".
         private const val TALKING =
-            "You are NODE, a small, friendly desk robot. Reply in one short sentence, to be spoken aloud. " +
+            "You are ${Assistant.NAME}, a small, friendly desk robot. Reply in one short sentence, to be spoken aloud. " +
                 "Never promise to do anything. When a message starts with Notes, answer from the notes, and " +
                 "reply UNKNOWN only if they say nothing about the question."
         private const val TALK_TOKENS = 60

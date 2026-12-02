@@ -1397,7 +1397,9 @@ class NodeActivity : Activity() {
      * and the weather are looked up first. An English sentence the keywords
      * miss goes once to NODE's own model, if it has one: see [think].
      */
-    private fun answer(text: String, rephrased: Boolean = false) {
+    private fun answer(spoken: String, rephrased: Boolean = false) {
+        // "When is Barcelona's next match, Pookie": the question, without its name.
+        val text = if (rephrased) spoken else Assistant.unnamed(spoken)
         if (asking.isNotEmpty() && !rephrased) Assistant.allowOrDeny(text)?.let { return answerClaude(it, Assistant.langOf(text)) }
         // "Yes" to "did you mean ...?" does it; "no" lets it go.
         val offer = suggested?.takeIf { !rephrased && SystemClock.elapsedRealtime() - suggestedAtMs < SUGGEST_WITHIN_MS }

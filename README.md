@@ -169,7 +169,8 @@ with or without "Hey Buddy", is still in the code, switched off: `WAKE` in `Node
 | "Nice to meet you" / "Good to see you" | "भेटेर खुसी लाग्यो" | "Nice to see you too!" |
 | "I'm back" | "म आएँ" | "Welcome back!" |
 | "How are you?" / "What's up?" | "कस्तो छ?" | "I'm good, thanks! How are you?" — and "I'm fine" gets "Glad to hear it!" |
-| "What's your name?" | "तिम्रो नाम के हो?" | "I'm NODE, your desk buddy." |
+| "What's your name?" | "तिम्रो नाम के हो?" | "I'm Pookie, your desk buddy." |
+| "Hi Pookie" / "When is Barcelona's next match, Pookie?" | "पुकी कति बज्यो" | Its name, anywhere in a sentence, is left out before the sentence is understood or searched; its name alone is a hello |
 | "Bye" / "See you" | "बाइ" | "Bye! See you soon." |
 
 It answers in the language you spoke. These are matched by keyword, which is instant. An

@@ -284,10 +284,30 @@ object Assistant {
     // "a node" is how "hey node" is sometimes heard; "a note" is not, as in "take a note".
     private val WAKE_EN =
         Regex(
-            """(^|\s)((hey|hi|hello|ok|okay|hay) (buddy|buddie|budy|body|node|nodes|nod|note|know'd|no|know|knowed|noad)|""" +
-                """a (node|nod)|^buddy|^node)(\s|$)""",
+            """(^|\s)((hey|hi|hello|ok|okay|hay) (buddy|buddie|budy|body|node|nodes|nod|note|know'd|no|know|knowed|noad|$POOKIE_EN)|""" +
+                """a (node|nod)|^buddy|^node|^($POOKIE_EN))(\s|$)""",
         )
-    private val WAKE_NE = Regex("""(^|\s)(हे |ए )?(बडी|बड्डी|नोड|नोड्)(\s|$)""")
+    private val WAKE_NE = Regex("""(^|\s)(हे |ए )?(बडी|बड्डी|नोड|नोड्|$POOKIE_NE)(\s|$)""")
+
+    /** What it is called. */
+    const val NAME = "Pookie"
+
+    /** "Pookie" and how the recognizer hears it; not "bookie", a word of its own. */
+    private const val POOKIE_EN = "pookie+|pooky|pookey|pooki|pukie|pukey|puki"
+    private const val POOKIE_NE = "पुकी|पूकी|पुकि|पूकि"
+    private val NAMED = Regex("""(^|[\s,])($POOKIE_EN|$POOKIE_NE)(?=[\s,.!?।]|$)""", RegexOption.IGNORE_CASE)
+
+    /**
+     * The sentence without its name: "when is Barcelona's next match, Pookie"
+     * asks about Barcelona, not about Pookie. Its name alone is a hello.
+     */
+    fun unnamed(heard: String): String {
+        if (!NAMED.containsMatchIn(heard)) return heard
+        // "the match, Pookie?" -> "the match?": no comma or space left before the end.
+        val rest = heard.replace(NAMED, " ").replace(Regex("""[\s,]+([.!?।])"""), "$1")
+            .replace(Regex("""\s+"""), " ").trim(' ', ',')
+        return if (rest.none { it.isLetterOrDigit() }) (if (langOf(heard) == Lang.NE) "नमस्ते" else "hello") else rest
+    }
 
     fun parse(heard: String): Command {
         val t = normalise(heard)
@@ -1244,7 +1264,7 @@ object Assistant {
             Greeting.FINE -> "Glad to hear it!"
             Greeting.NICE -> "Nice to see you too!"
             Greeting.BACK -> "Welcome back!"
-            Greeting.NAME -> "I'm NODE, your desk buddy."
+            Greeting.NAME -> "I'm $NAME, your desk buddy."
             Greeting.BYE -> "Bye! See you soon."
         }
         // Said only when the lookup failed: what it found is read out instead.
@@ -1335,7 +1355,7 @@ object Assistant {
             Greeting.FINE -> "सुनेर खुसी लाग्यो!"
             Greeting.NICE -> "तपाईंलाई भेटेर मलाई पनि खुसी लाग्यो!"
             Greeting.BACK -> "फेरि स्वागत छ!"
-            Greeting.NAME -> "म NODE, तपाईंको डेस्क साथी।"
+            Greeting.NAME -> "म पुकी, तपाईंको डेस्क साथी।"
             Greeting.BYE -> "बाइ! फेरि भेटौंला।"
         }
         is Command.News -> "अहिले समाचार ल्याउन सकिनँ।"
