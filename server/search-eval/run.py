@@ -34,9 +34,16 @@ def matches(text, patterns):
     return bool(text) and all(re.search(p, text, re.I) for p in patterns)
 
 
+# node-temp.sh's mark while it has Ollama stopped: it starts it again, and removes this, below 70 C.
+STOPPED = "/run/node-temp-stopped-ollama"
+
+
 def cool():
-    """Waits for the CPU to be under 75 C: a run must not be cut off by node-temp.sh's cooling stop at 95."""
-    while int(open(TEMP).read()) // 1000 >= 75:
+    """
+    Waits for the CPU to be under 75 C and for Ollama to be running: a run must not be cut off by node-temp.sh's
+    cooling stop at 95, nor spend its tries while Ollama is still stopped.
+    """
+    while int(open(TEMP).read()) // 1000 >= 75 or os.path.exists(STOPPED):
         time.sleep(15)
 
 
