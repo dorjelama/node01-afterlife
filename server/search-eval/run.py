@@ -2,7 +2,7 @@
 """The search test set: each question through the chat's search and the phone's, then answered; scored and timed.
 
 Run on the server, beside the chat (it imports chat.py for the chat's own search) and the collector's phone
-address: python3 run.py [questions.jsonl] > results.txt. Answers come from the quick model, qwen2.5:3b, for both,
+address: python3 run.py [--plain] [questions.jsonl] > results.txt. Answers come from the quick model, qwen2.5:3b, for both,
 so the score is the search's, not the model's. Waits whenever the CPU is hot, so a cooling stop never spoils a run.
 
 Scores, per question and in all:
@@ -16,6 +16,9 @@ sys.path.insert(0, os.path.expanduser("~/aquarium-chat-app"))
 import chat  # noqa: E402
 
 MODEL = "qwen2.5:3b"
+# --plain: search the question as asked, as the chat did before it rewrote questions (the baseline).
+PLAIN = "--plain" in sys.argv
+ARGS = [a for a in sys.argv[1:] if a != "--plain"]
 PHONE = open(os.path.expanduser("~/.config/node-collect")).read().strip()
 TEMP = "/sys/class/thermal/thermal_zone0/temp"
 # The phone's own answering instructions and length, as Rephraser.TALKING and TALK_TOKENS have them.
@@ -50,9 +53,12 @@ def answer(system, user, tokens):
     return ""
 
 
-def chat_pipeline(q):
+def chat_pipeline(q, before=None):
     t = time.time()
-    results = chat.read_pages(chat.search(q))
+    history = [{"role": "user", "content": before}] if before else []
+    query = q if PLAIN else chat.search_query(q, history, chat.route(q, bool(before and chat.route(before)[1]))[1])
+    print(f"      search: {query!r}", flush=True)
+    results = chat.read_pages(chat.search(query))
     given = chat.results_block(q, results)
     searched = time.time() - t
     t = time.time()
@@ -60,7 +66,7 @@ def chat_pipeline(q):
     return given, said, searched, time.time() - t
 
 
-def phone_pipeline(q):
+def phone_pipeline(q, before=None):  # the phone looks up the question alone
     t = time.time()
     try:
         with urllib.request.urlopen(PHONE + "lookup?" + urllib.parse.urlencode({"q": q}), timeout=60) as r:
@@ -74,14 +80,14 @@ def phone_pipeline(q):
 
 
 def main():
-    path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "questions.jsonl")
+    path = ARGS[0] if ARGS else os.path.join(os.path.dirname(os.path.abspath(__file__)), "questions.jsonl")
     questions = [json.loads(line) for line in open(path, encoding="utf-8") if line.strip()]
     totals = {}
     for name, run in (("phone", phone_pipeline), ("chat", chat_pipeline)):
         rows = []
         print(f"\n===== {name}", flush=True)
         for item in questions:
-            given, said, searched, answering = run(item["q"])
+            given, said, searched, answering = run(item["q"], item.get("before"))
             row = {"q": item["q"], "kind": item["kind"], "found": matches(given, item["expect"]),
                    "right": matches(said, item["expect"]), "search_s": round(searched, 1), "answer_s": round(answering, 1)}
             rows.append(row)
@@ -90,7 +96,7 @@ def main():
         totals[name] = rows
     print("\n===== TOTALS (found = the search had it; right = the answer said it)", flush=True)
     for name, rows in totals.items():
-        for kind in ("fact", "fish", "now", "all"):
+        for kind in ("fact", "fish", "now", "follow", "all"):
             sel = [r for r in rows if kind == "all" or r["kind"] == kind]
             if not sel:
                 continue

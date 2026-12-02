@@ -50,6 +50,12 @@ class Search(unittest.TestCase):
         self.assertEqual("news", chat.search_params("What is the latest news about Nepal?").get("categories"))
         self.assertNotIn("categories", chat.search_params("ideal temperature for neon tetras"))
 
+    def test_the_rewritten_query_is_cleaned(self):
+        self.assertEqual("aquarium cloudy water cause", chat.clean_query('Query: "aquarium cloudy water cause".\nok', "x"))
+        self.assertEqual("water is cloudy", chat.clean_query("", "water is cloudy"), "nothing back: the message itself")
+        self.assertEqual("q", chat.clean_query(" ".join(["word"] * 17), "q"), "a ramble: the message itself")
+        self.assertEqual("Nepal news", chat.clean_query("Nepal", "latest news about Nepal?"), "news stays news")
+
     def test_picks_usable_results(self):
         found = [{"title": "Neon tetra care", "url": "https://example.org/neon", "content": "Keep them   at 22-26 C."},
                  {"title": "No link", "url": "javascript:alert(1)", "content": "x"},

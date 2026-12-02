@@ -313,6 +313,44 @@ def search(query):
     return pick_results(found)
 
 
+REWRITE = """Turn the owner's last message into one web search query: the few words a person would type into a
+search engine, spelled correctly. Keep everything the message asks; use the earlier messages only to say who or
+what "it", "they", "she" or "that" means.{aqua} Reply with the query alone."""
+# Worked examples, as earlier turns: a small model copies an example far better than it follows a rule.
+REWRITE_EXAMPLES = [
+    ("Earlier messages:\n- user: who directed Titanic\n\nLast message: how old is he", "James Cameron age"),
+    ("Last message: whats the wether in kathmandu tomorow", "Kathmandu weather tomorrow"),
+    ("Last message: my shrimps keep dying after water change", "aquarium shrimp dying after water change"),
+]
+REWRITE_AQUA = (" The owner keeps a freshwater aquarium: when the message is about their tank, fish, shrimp, snails, "
+                "plants or water, put the word aquarium in the query.")
+
+
+def search_query(text, history, aqua):
+    """
+    What to search for: the owner's message as a search engine wants it -- the follow-up "when was she born" made
+    whole, typos fixed, the tank named -- by the quick model; the message itself if that fails or says too much.
+    """
+    earlier = "\n".join(f"- {m['role']}: {m['content'][:200]}" for m in history[-3:])
+    prompt = (f"Earlier messages:\n{earlier}\n\n" if earlier else "") + f"Last message: {text}"
+    try:
+        shots = [{"role": r, "content": c} for ask, said in REWRITE_EXAMPLES for r, c in (("user", ask), ("assistant", said))]
+        raw = ollama_once(QUICK, [{"role": "system", "content": REWRITE.format(aqua=REWRITE_AQUA if aqua else "")}]
+                          + shots + [{"role": "user", "content": prompt}], -1, 24)
+    except Exception:
+        raw = ""
+    return clean_query(raw, text)
+
+
+def clean_query(raw, text):
+    """The model's query on one line, without quotes or a label; [text] itself if there is none or it rambles."""
+    q = re.sub(r"^(search( query)?|query)\s*:\s*", "", (raw.strip().splitlines() or [""])[0], flags=re.I).strip(" \"'`.")
+    if not q or len(q.split()) > 16:
+        q = text
+    # The news search is chosen by the words: keep "news" when the owner asked for it and the rewrite dropped it.
+    return q + " news" if NEWS_WORDS.search(text) and not NEWS_WORDS.search(q) else q
+
+
 def pick_results(found):
     """The first [SEARCH_RESULTS] usable results: an http(s) link and a title; snippets cut short."""
     out = []
@@ -627,7 +665,9 @@ def answer(chat_id, text, tier, want_search, send, again=False, chosen=None):
     results = []
     if searching:
         send("status", "Searching the web…")
-        results = search(text)
+        query = search_query(text, chat["messages"], aqua)
+        send("status", f"Searching the web for “{query}”…")
+        results = search(query)
         send("sources", [{"title": r["title"], "url": r["url"], "host": r["host"]} for r in results])
         if results:
             send("status", "Reading the top pages…")
