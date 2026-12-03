@@ -196,6 +196,14 @@ Settings → Voice → Offline speech recognition; the recognizer then fetches i
 background, on Wi-Fi and charging while the phone is idle). Until that model is there, NODE
 uses Google's online recognition instead: the sentence goes to Google to be turned into text,
 and the caption says `· online` while it listens. It tries offline again every ten minutes.
+On this phone (Google app 17.78) offline never works for other apps, even with the English
+packs installed: it starts, then answers "language unavailable" (error 13).
+
+**Hands-free English is heard on the phone, by [Vosk](https://alphacephei.com/vosk/).** Its small
+English model (about 40 MB) is downloaded once into the app's storage the first time NODE starts;
+until it has loaded, Google covers. Vosk has no "Pookie" and hears "pooky" or "pokey", or "booking"
+and "poking" after hey or hi; NODE takes all of those as its name. A tap still uses Google, which
+knows far more names; Nepali is always Google, online.
 Spoken answers use a voice installed on the phone where there is one; Nepali, with none here,
 uses Google's online voice. See [engineering notes](docs/ENGINEERING-NOTES.md).
 
@@ -578,9 +586,9 @@ stops the face, the front camera and the voice assistant, and starts the rear ca
   it too. The key in the address is all that guards it.
 - **The microphone listens hands-free while you are at the desk**, for its name: only while it
   has seen you in the last 2 minutes and the room is lit, and **● LISTENING** shows whenever it
-  does. Otherwise it is open after a tap or a wave, for one sentence. Recognition is offline when the
-  phone has the model and online through Google when it does not, and the screen says
-  which; see [Voice](#voice).
+  does. Hands-free English is recognized on the phone by Vosk and never sent anywhere. Otherwise
+  the microphone is open after a tap or a wave, for one sentence, and that goes to Google online
+  (as does Nepali); the screen says `· online`. See [Voice](#voice).
 - **No cloud AI.** The voice assistant is a fixed set of commands. With
   [an AI model on your own server](#ai-on-your-own-server), an English sentence the keywords
   miss goes to that server over your Wi-Fi as **plain HTTP**, with the notes for an answer and

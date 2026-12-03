@@ -61,12 +61,16 @@ kotlin {
     compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) }
 }
 
-// One runtime dependency: MediaPipe's on-device vision tasks, for hand
-// tracking and camera activities. NODE's language model runs on the user's
-// own server and is reached over HTTP (Rephraser.kt), so it needs no library.
-// kotlin-stdlib is contributed automatically by the Kotlin Android plugin.
-// JUnit is test-only and never reaches the APK.
+// MediaPipe's on-device vision tasks, for hand tracking and camera
+// activities. Vosk, for hearing "Pookie" hands-free in English on the phone
+// (its model is downloaded at runtime: VoskModel.kt); as an aar it does not
+// pull in JNA, so JNA's aar, with its Android native library, is listed too.
+// NODE's language model runs on the user's own server and is reached over
+// HTTP (Rephraser.kt), so it needs no library. kotlin-stdlib is contributed
+// automatically by the Kotlin Android plugin. JUnit is test-only.
 dependencies {
     implementation("com.google.mediapipe:tasks-vision:0.10.35")
+    implementation("com.alphacephei:vosk-android:0.3.47@aar")
+    implementation("net.java.dev.jna:jna:5.13.0@aar")
     testImplementation("junit:junit:4.13.2")
 }

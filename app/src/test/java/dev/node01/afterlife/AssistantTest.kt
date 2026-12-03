@@ -199,6 +199,16 @@ class AssistantTest {
             Assistant.handsFree("when is barcelona next match pookie", facing = false),
         )
         assertNull(Assistant.handsFree("my bookie called", facing = false))
+        // As Vosk hears it, which has no "Pookie".
+        assertEquals("hello", Assistant.handsFree("hey booking", facing = false))
+        assertEquals("what time is it", Assistant.handsFree("hi poking what time is it", facing = false))
+        assertEquals("what time is it", Assistant.handsFree("pooky what time is it", facing = false))
+        assertEquals(
+            "when his barcelona next match pokey",
+            Assistant.handsFree("when his barcelona next match pokey", facing = false),
+        )
+        assertNull(Assistant.handsFree("booking a flight for friday", facing = false))
+        assertNull(Assistant.handsFree("stop poking me", facing = false))
     }
 
     @Test

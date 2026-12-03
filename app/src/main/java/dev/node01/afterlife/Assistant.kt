@@ -285,9 +285,10 @@ object Assistant {
     private val NEWS_ABOUT = Regex("""\bnews (about|on|from|of|in) (.+)""")
 
     // "a node" is how "hey node" is sometimes heard; "a note" is not, as in "take a note".
+    // Vosk, which has no "Pookie", hears "hey booking" and "hi poking": only after a greeting.
     private val WAKE_EN =
         Regex(
-            """(^|\s)((hey|hi|hello|ok|okay|hay) (buddy|buddie|budy|body|node|nodes|nod|note|know'd|no|know|knowed|noad|$POOKIE_EN)|""" +
+            """(^|\s)((hey|hi|hello|ok|okay|hay) (buddy|buddie|budy|body|node|nodes|nod|note|know'd|no|know|knowed|noad|booking|poking|$POOKIE_EN)|""" +
                 """a (node|nod)|^buddy|^node|^($POOKIE_EN))(\s|$)""",
         )
     private val WAKE_NE = Regex("""(^|\s)(हे |ए )?(बडी|बड्डी|नोड|नोड्|$POOKIE_NE)(\s|$)""")
@@ -295,8 +296,8 @@ object Assistant {
     /** What it is called. */
     const val NAME = "Pookie"
 
-    /** "Pookie" and how the recognizer hears it; not "bookie", a word of its own. */
-    private const val POOKIE_EN = "pookie+|pooky|pookey|pooki|pukie|pukey|puki"
+    /** "Pookie" and how the recognizers hear it (Vosk: "pooky", "pokey"); not "bookie", a word of its own. */
+    private const val POOKIE_EN = "pookie+|pooky|pookey|pokey|pooki|pukie|pukey|puki"
     private const val POOKIE_NE = "पुकी|पूकी|पुकि|पूकि"
     private val NAMED = Regex("""(^|[\s,])($POOKIE_EN|$POOKIE_NE)(?=[\s,.!?।]|$)""", RegexOption.IGNORE_CASE)
 
