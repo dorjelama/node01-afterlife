@@ -237,13 +237,16 @@ object Assistant {
      * Hands-free: what to act on in a sentence heard while NODE listens in the
      * background, or null to let it pass unanswered and unshown.
      *
-     * With its name, the rest of the sentence; its name alone is a hello. No
+     * With its name first, the rest of the sentence; its name alone is a hello.
+     * "Pookie" anywhere else, the whole sentence. No
      * name is needed when you are [facing] it, but then only a sentence that is
      * a command or a greeting counts: talk that is not for NODE is never answered.
      */
     fun handsFree(heard: String, facing: Boolean): String? {
         val rest = wake(heard)
         if (rest != null) return rest.ifBlank { if (langOf(heard) == Lang.NE) "नमस्ते" else "hello" }
+        // Its name later on: "when is Barcelona's next match, Pookie". answer() takes the name out.
+        if (NAMED.containsMatchIn(heard)) return heard
         return if (facing && parse(heard) != Command.Unknown) heard else null
     }
 

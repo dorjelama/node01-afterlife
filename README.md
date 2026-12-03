@@ -124,8 +124,10 @@ have. The phone's own page shows this block with your address filled in, and cop
 
 **Tap the screen or wave over its top edge**, wait for the blip, and say one sentence. What it
 hears appears under the eyes as you speak; the answer is shown and spoken. Tap again to stop
-listening. There is no wake word and nothing listens in the background. (A hands-free mode,
-with or without "Hey Buddy", is still in the code, switched off: `WAKE` in `NodeActivity.kt`.)
+listening. Or just say its name: while it has seen you at the desk in the last 2 minutes and the
+room is lit, it listens hands-free (**● LISTENING**) for "hi Pookie", "Pookie, what time is it" or
+"when is Barcelona's next match, Pookie". While you face it, a command needs no name. Talk that is
+not for it is never shown or answered. To switch hands-free off, set `WAKE` in `NodeActivity.kt` to false.
 
 | Say | Or in Nepali | NODE |
 |---|---|---|
@@ -574,8 +576,9 @@ stops the face, the front camera and the voice assistant, and starts the rear ca
   can open the camera view, and the face looks the same whether or not they do. The view
   crosses your Wi-Fi as **plain HTTP**, so anyone able to read your Wi-Fi traffic could see
   it too. The key in the address is all that guards it.
-- **The microphone is open only when you ask.** After a tap or a wave, for one sentence. There
-  is no wake word and nothing listens in the background. Recognition is offline when the
+- **The microphone listens hands-free while you are at the desk**, for its name: only while it
+  has seen you in the last 2 minutes and the room is lit, and **● LISTENING** shows whenever it
+  does. Otherwise it is open after a tap or a wave, for one sentence. Recognition is offline when the
   phone has the model and online through Google when it does not, and the screen says
   which; see [Voice](#voice).
 - **No cloud AI.** The voice assistant is a fixed set of commands. With
@@ -724,7 +727,8 @@ Everything configurable is a constant — there is no settings screen, by design
 - A reminder reaches a week ahead at most — "tomorrow" or a weekday, not a date like "the 20th".
   A desk note from the page is still due now or within 24 hours.
 - Cancelling one reminder by name is English only; in Nepali, "टाइमर रद्द गर" calls them all off.
-- No wake word: you tap or wave to talk to it, by design.
+- Hands-free listening needs you seen at the desk in the last 2 minutes; if it has only seen
+  you at the monitor, tap or wave.
 - Voice understands a fixed set of phrasings and greetings, not free conversation.
 - No converting one calendar to the other by voice. Spoken into the English recognizer, a
   Nepali month name comes back as whatever English word sounds nearest — "Mangsir" arrives

@@ -192,6 +192,13 @@ class AssistantTest {
         // Its name on its own is a hello, in the language it was said in.
         assertEquals("hello", Assistant.handsFree("hey buddy", facing = false))
         assertEquals(Command.Greet(Greeting.HELLO), parse(Assistant.handsFree("हे बडी", facing = false)!!))
+        // "Pookie" anywhere in the sentence, not facing it.
+        assertEquals("hello", Assistant.handsFree("hi pookiee", facing = false))
+        assertEquals(
+            "when is barcelona next match pookie",
+            Assistant.handsFree("when is barcelona next match pookie", facing = false),
+        )
+        assertNull(Assistant.handsFree("my bookie called", facing = false))
     }
 
     @Test

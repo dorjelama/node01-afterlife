@@ -1029,7 +1029,7 @@ class NodeActivity : Activity() {
      * and none is; stops one that should not. Each session ends by itself after
      * a sentence or a silence, and the next reevaluate starts another.
      *
-     * Does nothing while [WAKE] is off, which is how NODE ships: you tap or wave.
+     * Does nothing while [WAKE] is off: then you tap or wave.
      */
     private fun keepWakeListening(now: Long) {
         val sp = speaker
@@ -2535,10 +2535,10 @@ class NodeActivity : Activity() {
         const val ALARM_REPEAT_MS = 10_000L
 
         /**
-         * Listen hands-free while you are at the desk, with or without "Hey Buddy".
+         * Listen hands-free while you are at the desk: "hi Pookie", or a command while you face it.
          * Off: NODE listens only after a tap or a wave, for one sentence.
          */
-        const val WAKE = false
+        const val WAKE = true
 
         /**
          * Seen this recently counts as at the desk, for listening. The camera only
