@@ -30,6 +30,17 @@ search:
   formats:
     - html
     - json
+# More than the default DuckDuckGo and Google CSE: those two block the server after a busy night of searches,
+# and with only them a search then finds nothing. With these, the others still answer.
+engines:
+  - name: bing
+    disabled: false
+  - name: brave
+    disabled: false
+  - name: google
+    disabled: false
+  - name: yahoo
+    disabled: false
 EOF
   chmod 600 searxng-settings.yml
 fi
