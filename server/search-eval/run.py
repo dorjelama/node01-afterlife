@@ -27,7 +27,7 @@ TEMP = "/sys/class/thermal/thermal_zone0/temp"
 # The phone's own answering instructions and length, as Rephraser.TALKING and TALK_TOKENS have them.
 PHONE_SYSTEM = ("You are NODE, a small, friendly desk robot. Reply in one short sentence, to be spoken aloud. Never promise "
                 "to do anything. When a message starts with Notes, answer from the notes, and reply UNKNOWN only if they say "
-                "nothing about the question.")
+                "nothing about the question. Say it in your own words, as one whole sentence.")
 
 
 def matches(text, patterns):

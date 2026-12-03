@@ -91,6 +91,24 @@ class Search(unittest.TestCase):
         self.assertEqual(chat.SPOKEN_CHARS, len(chat.notes_text([{"content": "x" * 2000}])))
         self.assertEqual("", chat.notes_text([]))
 
+    def test_spoken_notes_drop_pages_not_about_the_question(self):
+        pages = {"Barcelona next match schedule": "On 17 January OpenAI said it would test ads over the next year.",
+                 "latest news about Nepal": "KATHMANDU (Reuters) - Nepal has declared thousands missing dead.",
+                 "distance to the moon": "The Moon's average distance to Earth is 384,399 km."}
+        saved = chat.route, chat.search_query, chat.with_house, chat.search, chat.read_pages
+        try:
+            chat.route = lambda q: (None, False)
+            chat.search_query = lambda q, history, aqua: q
+            chat.with_house = lambda results, query, aqua, budget: []
+            chat.search = lambda q: [q]
+            chat.read_pages = lambda found, q, budget: [{"content": "", "page": pages[q], "url": "https://e.com/", "host": "e.com"}]
+            self.assertEqual("", chat.spoken_notes("Barcelona next match schedule")["notes"], "junk: the phone looks it up")
+            self.assertEqual([], chat._spoken["Barcelona next match schedule"]["hosts"], "and no site is blamed for it")
+            self.assertIn("Nepal", chat.spoken_notes("latest news about Nepal")["notes"], "news words aside")
+            self.assertIn("384,399", chat.spoken_notes("distance to the moon")["notes"])
+        finally:
+            chat.route, chat.search_query, chat.with_house, chat.search, chat.read_pages = saved
+
     def test_picks_usable_results(self):
         found = [{"title": "Neon tetra care", "url": "https://example.org/neon", "content": "Keep them   at 22-26 C."},
                  {"title": "No link", "url": "javascript:alert(1)", "content": "x"},

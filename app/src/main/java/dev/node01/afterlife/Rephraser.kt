@@ -243,18 +243,21 @@ class Rephraser(private val server: String = SERVER, private val model: String =
         // Short: it is spoken, and every word costs a moment.
         // "Reply UNKNOWN if they do not answer it" was taken too far: it said UNKNOWN to the moon's
         // distance with the distance in the notes, and to "what's your favourite colour".
+        // "In your own words": without it, it read out a page's scrap, "Next Match 1xbet-multi FC Barcelona La Liga".
         private const val TALKING =
             "You are ${Assistant.NAME}, a small, friendly desk robot. Reply in one short sentence, to be spoken aloud. " +
                 "Never promise to do anything. When a message starts with Notes, answer from the notes, and " +
-                "reply UNKNOWN only if they say nothing about the question."
+                "reply UNKNOWN only if they say nothing about the question. Say it in your own words, as one whole sentence."
         private const val TALK_TOKENS = 60
 
         /** The model's [raw] reply as one line -- a sentence for the parser, `ASK`, or an answer -- or null for `UNKNOWN`. */
         fun clean(raw: String): String? {
             val line = raw.lineSequence().map { it.trim().trim('"', '\'', '`').trim() }.firstOrNull { it.isNotEmpty() }
                 ?: return null
-            if (line.equals("UNKNOWN", ignoreCase = true)) return null
-            return line.take(MAX_CHARS)
+            // An answer it gave up on halfway, "Next Match ... 21:00 CET. UNKNOWN", is said without the UNKNOWN.
+            val said = line.removeSuffix("UNKNOWN").trim()
+            if (said.isEmpty() || said.equals("UNKNOWN", ignoreCase = true)) return null
+            return said.take(MAX_CHARS)
         }
 
         /** The answer [EXAMPLES] gives for [heard], capitals and punctuation aside, or null if it is not one of them. */

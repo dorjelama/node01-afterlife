@@ -430,11 +430,16 @@ def spoken_notes(question):
     aqua = route(question)[1]
     query = search_query(question, [], aqua)
     found = with_house([], query, aqua, SPOKEN_CHARS) or read_pages(search(query), query, SPOKEN_CHARS)
+    notes = notes_text(found)
+    # Pages not about the question -- a blocked engine's junk -- are worse than none: the phone then looks it up itself.
+    # "latest" and "news" are left out: the news says "Nepal", not "latest news about Nepal".
+    if not covers(NEWS_WORDS.sub(" ", query), notes):
+        found, notes = [], ""
     with _spoken_lock:
         _spoken[question] = {"query": query, "hosts": [r["host"] for r in found if r.get("url")]}
         while len(_spoken) > 50:
             del _spoken[next(iter(_spoken))]
-    return {"query": query, "notes": notes_text(found)}
+    return {"query": query, "notes": notes}
 
 
 # NODE's last spoken searches, so "that's wrong" can say which sites were behind the answer.
