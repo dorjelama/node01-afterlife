@@ -25,7 +25,7 @@ android {
     }
 
     // The hand model is read straight out of the APK, which needs it stored uncompressed.
-    androidResources { noCompress += "task" }
+    androidResources { noCompress += listOf("task", "tflite") }
 
     buildTypes {
         debug {
@@ -61,13 +61,16 @@ kotlin {
     compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) }
 }
 
-// Two runtime dependencies: MediaPipe's on-device hand landmarker, for hand
-// tracking, and LiteRT-LM, to run NODE's own fine-tuned model (Rephraser.kt).
-// kotlin-stdlib is contributed automatically by the Kotlin Android plugin.
-// JUnit is test-only and never reaches the APK.
+// MediaPipe's on-device vision tasks, for hand tracking and camera
+// activities. Vosk, for hearing "Pookie" hands-free in English on the phone
+// (its model is downloaded at runtime: VoskModel.kt); as an aar it does not
+// pull in JNA, so JNA's aar, with its Android native library, is listed too.
+// NODE's language model runs on the user's own server and is reached over
+// HTTP (Rephraser.kt), so it needs no library. kotlin-stdlib is contributed
+// automatically by the Kotlin Android plugin. JUnit is test-only.
 dependencies {
     implementation("com.google.mediapipe:tasks-vision:0.10.35")
-    // Built with Kotlin 2.4, which is why the Kotlin plugin is 2.4 too.
-    implementation("com.google.ai.edge.litertlm:litertlm-android:0.19.1")
+    implementation("com.alphacephei:vosk-android:0.3.47@aar")
+    implementation("net.java.dev.jna:jna:5.13.0@aar")
     testImplementation("junit:junit:4.13.2")
 }

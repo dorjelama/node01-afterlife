@@ -12,6 +12,11 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.util.Log
 import java.util.Locale
+import kotlin.concurrent.thread
+import org.json.JSONObject
+import org.vosk.Model
+import org.vosk.Recognizer
+import org.vosk.android.SpeechService
 
 /**
  * One utterance at a time, through the phone's own speech recognizer --
@@ -24,9 +29,12 @@ import java.util.Locale
  * [OFFLINE_RETRY_MS] -- every attempt makes the recognizer beep -- then tries
  * offline again, in case the model has arrived.
  *
- * The microphone is open only between [listen] and the result: there is no
- * wake word and nothing listens in the background. Main thread only, as
- * SpeechRecognizer requires.
+ * Hands-free English ([listen] with quiet) goes to Vosk instead, once its
+ * model is on the phone ([VoskModel]): heard on the phone, never sent
+ * anywhere, and no beep. A tap still uses Google, which knows more names.
+ *
+ * The microphone is open only between [listen] and the result. Main thread
+ * only, as SpeechRecognizer requires.
  */
 class Listener(private val context: Context, private val events: Events) : RecognitionListener {
 
@@ -59,6 +67,25 @@ class Listener(private val context: Context, private val events: Events) : Recog
     private val audio = context.getSystemService(AudioManager::class.java)
     private val main = Handler(Looper.getMainLooper())
 
+    /** Vosk's English model, once loaded; until then hands-free English goes to Google too. */
+    @Volatile
+    private var vosk: Model? = null
+
+    @Volatile
+    private var destroyed = false
+    private var voskService: SpeechService? = null
+    private var voskRecognizer: Recognizer? = null
+
+    init {
+        thread(name = "vosk-model") {
+            runCatching {
+                val model = Model(VoskModel.folder(context.filesDir).path)
+                if (destroyed) model.close() else vosk = model
+                Log.d(TAG, "listen: offline English ready")
+            }.onFailure { Log.d(TAG, "listen: no offline English: ${it.message}") }
+        }
+    }
+
     /** Streams this class muted to hide the recognizer's beep, to unmute again. */
     private val muted = mutableListOf<Int>()
     private val unmute = Runnable { restoreBeep() }
@@ -72,7 +99,8 @@ class Listener(private val context: Context, private val events: Events) : Recog
     private var hushedFrom = -1
 
     fun hush() {
-        if (hushedFrom >= 0) return
+        // Vosk makes no beep.
+        if (hushedFrom >= 0 || (vosk != null && primary == Lang.EN)) return
         runCatching {
             val was = audio.getStreamVolume(AudioManager.STREAM_NOTIFICATION)
             if (was > 0) {
@@ -101,8 +129,66 @@ class Listener(private val context: Context, private val events: Events) : Recog
         val system = Locale.getDefault().takeIf { it.language == Locale.forLanguageTag(primary.tag).language }
         tag = system?.toLanguageTag() ?: primary.tag
         online = SystemClock.elapsedRealtime() < offlineRetryAtMs
-        start()
+        val model = vosk
+        if (quiet && primary == Lang.EN && model != null) listenOffline(model) else start()
     }
+
+    private fun listenOffline(model: Model) {
+        endOffline()
+        try {
+            val r = Recognizer(model, VOSK_RATE)
+            voskRecognizer = r
+            voskService = SpeechService(r, VOSK_RATE).also { it.startListening(voskEvents) }
+        } catch (e: Exception) {
+            endOffline()
+            Log.d(TAG, "listen: vosk cannot start: ${e.message}")
+            events.onFailed("microphone error", silence = false, busy = false)
+            return
+        }
+        Log.d(TAG, "listen: en vosk")
+        events.onListening(online = false)
+    }
+
+    /** Stops Vosk and lets go of the microphone. */
+    private fun endOffline() {
+        voskService?.let {
+            it.cancel()
+            it.shutdown()
+        }
+        voskService = null
+        voskRecognizer?.close()
+        voskRecognizer = null
+    }
+
+    private val voskEvents = object : org.vosk.android.RecognitionListener {
+        override fun onPartialResult(hypothesis: String?) {
+            text(hypothesis, "partial")?.let(events::onHeard)
+        }
+
+        // Each pause in speech ends a result; silence gives an empty one, and listening goes on.
+        override fun onResult(hypothesis: String?) {
+            val text = text(hypothesis, "text") ?: return
+            endOffline()
+            Log.d(TAG, "listen: heard words (vosk)")
+            events.onFinal(text)
+        }
+
+        override fun onFinalResult(hypothesis: String?) = Unit
+
+        override fun onError(exception: Exception?) {
+            endOffline()
+            Log.d(TAG, "listen: vosk: ${exception?.message}")
+            events.onFailed("microphone error", silence = false, busy = false)
+        }
+
+        override fun onTimeout() {
+            endOffline()
+            events.onFailed("heard nothing", silence = true, busy = false)
+        }
+    }
+
+    private fun text(json: String?, key: String): String? =
+        json?.let { runCatching { JSONObject(it).optString(key) }.getOrNull() }?.takeIf { it.isNotBlank() }
 
     private fun start() {
         val r = recognizer ?: SpeechRecognizer.createSpeechRecognizer(context).also {
@@ -130,11 +216,16 @@ class Listener(private val context: Context, private val events: Events) : Recog
     }
 
     fun cancel() {
+        endOffline()
         recognizer?.cancel()
         restoreBeep()
     }
 
     fun destroy() {
+        destroyed = true
+        endOffline()
+        vosk?.close()
+        vosk = null
         recognizer?.destroy()
         recognizer = null
         restoreBeep()
@@ -231,6 +322,9 @@ class Listener(private val context: Context, private val events: Events) : Recog
     private companion object {
         const val TAG = "NODE"
         const val EXTRA_ADDITIONAL_LANGUAGES = "android.speech.extra.EXTRA_ADDITIONAL_LANGUAGES"
+
+        /** What Vosk's small models are trained on. */
+        const val VOSK_RATE = 16_000f
 
         /** After offline fails, how long to go straight online before trying offline again. */
         const val OFFLINE_RETRY_MS = 10 * 60_000L

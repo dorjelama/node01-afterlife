@@ -73,7 +73,7 @@ object Mood {
         val listening: Boolean = false,
         /** What has been heard so far while [listening]. */
         val heard: String? = null,
-        /** The on-phone model is working out what was said, or an answer to it. */
+        /** NODE's model is working out what was said, or an answer to it. */
         val thinking: Boolean = false,
         /** NODE's latest spoken answer, while it is still worth showing. */
         val reply: String? = null,
@@ -120,7 +120,8 @@ object Mood {
             amber -> Expression.WIDE to atYou
             i.petAgoMs < PET_MS -> Expression.HAPPY to atYou
             i.voiceAsleep -> Expression.CLOSED to RESTING
-            c?.state == ClaudeSessions.State.DONE && !c.seen ->
+            // For as long as "done" is up: a couple of minutes, seen or not.
+            c?.state == ClaudeSessions.State.DONE ->
                 Expression.HAPPY to (if (i.present) face else Gaze.Wander)
             i.present && i.presentForMs < GREET_MS && i.lastAbsenceMs >= SEARCH_MS -> Expression.WIDE to face
             c?.state == ClaudeSessions.State.WORKING ->

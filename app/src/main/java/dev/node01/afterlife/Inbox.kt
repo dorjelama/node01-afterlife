@@ -1,5 +1,7 @@
 package dev.node01.afterlife
 
+import java.util.Locale
+
 /**
  * Things waiting to be shown: desk notes from a browser, and reminders,
  * timers and focus sessions set by voice. Each is due at a moment; times are
@@ -28,6 +30,9 @@ class Inbox(notes: List<Note> = emptyList()) {
     private val notes = notes.sortedBy { it.dueMs }.toMutableList()
 
     val size get() = notes.size
+
+    /** Soonest first. */
+    val all: List<Note> get() = notes
 
     /** Returns the note as stored, or null if the text is empty. Oldest give way past [MAX_NOTES]. */
     fun add(text: String, delayMs: Long, nowMs: Long, kind: Kind = Kind.NOTE, repeatMs: Long = 0L): Note? {
@@ -71,6 +76,12 @@ class Inbox(notes: List<Note> = emptyList()) {
      * repeat. One "cancel" for both, so there is nothing to remember about
      * which word stops which.
      */
+    /** Takes back every note that starts with [prefix], shown or waiting: one that no longer holds. */
+    fun withdraw(prefix: String): Boolean = notes.removeAll { it.text.startsWith(prefix) }
+
+    /** "Cancel the stretch reminder": takes back only the ones that [matches]. Never a timer. */
+    fun cancel(topic: String, alarm: Boolean): Boolean = notes.removeAll { matches(it, topic, alarm) }
+
     fun cancelTimers(nowMs: Long): Boolean =
         notes.removeAll { (it.kind == Kind.TIMER && it.dueMs > nowMs) || it.repeatMs > 0 }
 
@@ -84,7 +95,20 @@ class Inbox(notes: List<Note> = emptyList()) {
     companion object {
         const val MAX_CHARS = 140
         const val MAX_NOTES = 8
-        const val MAX_DELAY_MS = 24 * 60 * 60_000L
+        /** A week and a day: "on Friday at 5", said on a Friday after five, is a week off. */
+        const val MAX_DELAY_MS = 8 * 24 * 60 * 60_000L
+
+        /**
+         * Whether "cancel" for [topic] means [note]: any alarm for "cancel the alarm",
+         * otherwise a note with every one of the topic's words in it. Never a timer.
+         */
+        fun matches(note: Note, topic: String, alarm: Boolean): Boolean {
+            if (note.kind == Kind.TIMER) return false
+            if (alarm) return note.kind == Kind.ALARM
+            val words = note.text.lowercase(Locale.ROOT).split(Regex("""[^\p{L}\p{N}]+"""))
+            val wanted = topic.lowercase(Locale.ROOT).split(' ').filter { it.isNotBlank() }
+            return wanted.isNotEmpty() && wanted.all { w -> words.any { it.startsWith(w) } }
+        }
 
         fun decode(stored: String?): Inbox = Inbox(
             stored.orEmpty().lines().mapNotNull { line ->

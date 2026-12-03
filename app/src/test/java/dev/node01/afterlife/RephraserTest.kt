@@ -18,6 +18,7 @@ class RephraserTest {
     @Test
     fun unknownIsNothing() {
         assertNull(Rephraser.clean("UNKNOWN"))
+        assertEquals("Celta de Vigo, Saturday 21:00 CET.", Rephraser.clean("Celta de Vigo, Saturday 21:00 CET. UNKNOWN"))
         assertNull(Rephraser.clean("unknown\n"))
         assertNull(Rephraser.clean(""))
         assertNull(Rephraser.clean("  \n "))

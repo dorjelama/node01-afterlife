@@ -6,3 +6,5 @@ local.properties
 .idea/
 .DS_Store
 *.litertlm
+__pycache__/
+.playwright-mcp/

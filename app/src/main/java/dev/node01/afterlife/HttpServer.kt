@@ -18,6 +18,8 @@ import kotlin.concurrent.thread
  *
  * - `GET  /<key>/`        the page: send a desk note, set up Claude Code
  * - `POST /<key>/claude`  a Claude Code hook event, as the hook's own JSON
+ * - `POST /<key>/claude/ask` a PermissionRequest, held open until it is allowed or denied by voice:
+ *                         the hook's decision as JSON, or 204 when no answer came and Claude asks on the PC
  * - `POST /<key>/note`    a desk note, as a form: `text`, `in` (minutes)
  * - `POST /<key>/face`    plays an animation or holds an expression, as a form: `play`
  * - `POST /<key>/say`     a line to read out once, as a form: `text`
@@ -28,15 +30,29 @@ import kotlin.concurrent.thread
  * - `GET  /<key>/cam`     the front camera's small live view, as MJPEG, for as long as it is held open
  * - `POST /<key>/mode`    what the phone is, as a form: `to` = `webcam`, `face`, or `release` to leave kiosk
  * - `GET  /<key>/webcam`  the webcam's page: `video` (MJPEG), `audio` (PCM) and `rec/` (clips) beside it
+ * - `GET  /<key>/activity` the camera activities allowed, and today's log of them, as JSON
+ * - `POST /<key>/activity` which camera activities NODE may notice, as a form: `watch` (comma-separated)
+ * - `GET  /<key>/aquarium` the aquarium's page: its care, its days, the live view and training
+ * - `GET  /<key>/tank`     the aquarium: its details, jobs, likely water state and the week's log, as JSON
+ * - `POST /<key>/tank`     the aquarium's details, as a form: `name`, `litres`, `kind`, `livestock`, `every.<JOB>` (days)
+ * - `POST /<key>/tank/done` an aquarium job done, as a form: `job` (`FEED`, `WATER_CHANGE`, ...)
+ * - `GET  /<key>/tank/photo` the rear camera's newest picture of the tank, as a JPEG; 404 before the first
+ * - `POST /<key>/tank/describe` takes a fresh picture of the tank now and has the model on the server describe it
+ *                         (a minute or two)
+ * - `POST /<key>/tank/label` what is really in that picture, as a form: `text`; kept beside it for training
+ * - `GET  /<key>/data`     for DJSERVER's collector: the tank's finished clips and the last two days' training
+ *                         files, with sizes, as JSON; `GET data/<path>` fetches one
  *
  * Every path sits under a random key shown on the phone's screen; anything
  * else is a 404. It is plain HTTP, so anyone able to sniff the Wi-Fi can read
  * the key and what is sent -- the camera views and the microphone included.
  * Home LAN only; never port-forward it. The front camera's view is only ever
  * live. The rear camera and the microphone run, and record clips to the phone,
- * only in webcam mode; in face mode `video` and `audio` stay open but silent.
+ * only in webcam mode; in face mode `audio` stays silent, and `video` shows the tank while the rear camera
+ * watches it.
  *
- * [onClaude], [onNote], [onFace], [onSay], [onUsage], [onTask], [onPc] and [onMode] are called on the connection's thread.
+ * [onClaude], [onNote], [onFace], [onSay], [onUsage], [onTask], [onPc], [onServerTemp], [onMode], [activity], [onWatch], [tank],
+ * [onTank], [onTankDone], [tankPhoto], [onTankDescribe] and [onTankLabel] are called on the connection's thread.
  *
  * One instance per session: [start], then [stop], then discard.
  */
@@ -44,19 +60,42 @@ class HttpServer(
     private val key: String,
     private val page: ByteArray,
     private val onClaude: (Map<String, String>) -> Unit,
+    /** Blocks the connection's thread until an answer: the decision JSON, or null for none. */
+    private val onClaudeAsk: (Map<String, String>) -> String?,
     private val onNote: (text: String, inMinutes: Int) -> Unit,
     private val onFace: (play: String) -> Unit,
     private val onSay: (text: String) -> Unit,
     private val onUsage: (SessionUsage) -> Unit,
     private val onTask: (title: String, description: String) -> Unit,
     private val onPc: (PcStats) -> Unit,
+    /** The AI server's CPU temperature, in whole degrees C, as its cron job reports it. */
+    private val onServerTemp: (celsius: Int) -> Unit,
     /** JPEG frames for the camera view, filled by [Presence] only while someone is watching. */
     private val cam: Hub,
     private val webcamPage: ByteArray,
+    /** The aquarium's own page, beside the main one. */
+    private val aquariumPage: ByteArray,
     private val recorder: LoopRecorder,
     private val video: Hub,
     private val audio: Hub,
     private val onMode: (to: String) -> Unit,
+    /** The camera activities allowed and today's log of them, as JSON; on the connection's thread. */
+    private val activity: () -> String,
+    private val onWatch: (watch: String) -> Unit,
+    /** The aquarium, its jobs and its log, as JSON; on the connection's thread. */
+    private val tank: () -> String,
+    /** The notes a spoken question [q] is answered from, as JSON; on the connection's thread, and online. */
+    private val lookup: (q: String) -> String,
+    private val onTank: (form: Map<String, String>) -> Unit,
+    private val onTankDone: (job: String) -> Unit,
+    /** The newest picture of the tank as a JPEG, or null if there is none yet; on the connection's thread. */
+    private val tankPhoto: () -> ByteArray?,
+    private val onTankDescribe: () -> Unit,
+    private val onTankLabel: (text: String) -> Unit,
+    /** For DJSERVER's collector: the tank's files to fetch, with their sizes, as JSON; on the connection's thread. */
+    private val dataList: () -> String,
+    /** One of those files, by a path [DATA_PATH] has already checked, or null if it is gone. */
+    private val dataFile: (path: String) -> java.io.File?,
 ) {
     @Volatile
     private var socket: ServerSocket? = null
@@ -104,6 +143,10 @@ class HttpServer(
                         respond(out, 204)
                         onClaude(JsonFields.extract(String(body, Charsets.UTF_8), ClaudeSessions.FIELDS))
                     }
+                    Route.ClaudeAsk -> readBody(head, input, out)?.let { body ->
+                        val decision = onClaudeAsk(JsonFields.extract(String(body, Charsets.UTF_8), ClaudeSessions.FIELDS))
+                        if (decision == null) respond(out, 204) else send(out, 200, "application/json", decision.toByteArray())
+                    }
                     Route.Note -> readBody(head, input, out)?.let { body ->
                         val form = parseForm(String(body, Charsets.UTF_8))
                         respond(out, 204)
@@ -134,6 +177,12 @@ class HttpServer(
                         respond(out, 204)
                         if (stats != null) onPc(stats)
                     }
+                    Route.ServerTemp -> readBody(head, input, out)?.let { body ->
+                        val c = parseForm(String(body, Charsets.UTF_8))["temp"]?.trim()?.toFloatOrNull()
+                            ?.takeIf { it.isFinite() && it in 0f..150f }?.toInt()
+                        respond(out, 204)
+                        if (c != null) onServerTemp(c)
+                    }
                     Route.Cam -> streamJpeg(out, cam)
                     Route.Mode -> readBody(head, input, out)?.let { body ->
                         val form = parseForm(String(body, Charsets.UTF_8))
@@ -141,6 +190,7 @@ class HttpServer(
                         onMode(form["to"].orEmpty())
                     }
                     Route.Webcam -> send(out, 200, "text/html; charset=utf-8", webcamPage)
+                    Route.Aquarium -> send(out, 200, "text/html; charset=utf-8", aquariumPage)
                     Route.Video -> streamJpeg(out, video)
                     Route.Audio -> {
                         // Raw signed 16-bit little-endian mono PCM at 48 kHz; the page plays it with Web Audio.
@@ -150,6 +200,38 @@ class HttpServer(
                             out.flush()
                         }
                     }
+                    Route.Activity -> send(out, 200, "application/json", activity().toByteArray())
+                    Route.Watch -> readBody(head, input, out)?.let { body ->
+                        val form = parseForm(String(body, Charsets.UTF_8))
+                        respond(out, 204)
+                        onWatch(form["watch"].orEmpty())
+                    }
+                    Route.Tank -> send(out, 200, "application/json", tank().toByteArray())
+                    Route.Lookup -> parseForm(head.path.substringAfter('?', ""))["q"]?.trim()?.take(MAX_QUESTION)
+                        ?.takeIf { it.isNotEmpty() }?.let { send(out, 200, "application/json", lookup(it).toByteArray()) }
+                        ?: notFound(out)
+                    Route.TankPhoto -> tankPhoto()?.let { send(out, 200, "image/jpeg", it) } ?: notFound(out)
+                    Route.TankDescribe -> readBody(head, input, out)?.let {
+                        respond(out, 204)
+                        onTankDescribe()
+                    }
+                    Route.TankLabel -> readBody(head, input, out)?.let { body ->
+                        val form = parseForm(String(body, Charsets.UTF_8))
+                        respond(out, 204)
+                        onTankLabel(form["text"].orEmpty())
+                    }
+                    Route.TankSetUp -> readBody(head, input, out)?.let { body ->
+                        val form = parseForm(String(body, Charsets.UTF_8))
+                        respond(out, 204)
+                        onTank(form)
+                    }
+                    Route.TankDone -> readBody(head, input, out)?.let { body ->
+                        val form = parseForm(String(body, Charsets.UTF_8))
+                        respond(out, 204)
+                        onTankDone(form["job"].orEmpty())
+                    }
+                    Route.DataList -> send(out, 200, "application/json", dataList().toByteArray())
+                    is Route.DataFile -> sendFile(out, dataFile(r.path))
                     Route.Clips -> send(out, 200, "text/html; charset=utf-8", clipList())
                     is Route.Clip -> sendClip(out, r.name)
                     Route.NotFound -> notFound(out)
@@ -248,6 +330,17 @@ class HttpServer(
         file.inputStream().use { it.copyTo(out, OUT_BUFFER_BYTES) }
     }
 
+    private fun sendFile(out: OutputStream, file: java.io.File?) {
+        if (file == null) return notFound(out)
+        val type = when (file.extension) {
+            "jpg" -> "image/jpeg"
+            "mp4" -> "video/mp4"
+            else -> "text/plain; charset=utf-8"
+        }
+        out.write(head(200, type, file.length()))
+        file.inputStream().use { it.copyTo(out, OUT_BUFFER_BYTES) }
+    }
+
     private fun notFound(out: OutputStream) = send(out, 404, "text/plain", "not found\n".toByteArray())
 
     private fun send(out: OutputStream, status: Int, type: String, body: ByteArray) {
@@ -271,17 +364,31 @@ class HttpServer(
     sealed interface Route {
         data object Page : Route
         data object Claude : Route
+        data object ClaudeAsk : Route
         data object Note : Route
         data object Face : Route
         data object Say : Route
         data object Usage : Route
         data object Task : Route
         data object Pc : Route
+        data object ServerTemp : Route
         data object Cam : Route
         data object Mode : Route
         data object Webcam : Route
+        data object Aquarium : Route
         data object Video : Route
         data object Audio : Route
+        data object Activity : Route
+        data object Watch : Route
+        data object Tank : Route
+        data object Lookup : Route
+        data object TankSetUp : Route
+        data object TankDone : Route
+        data object TankPhoto : Route
+        data object TankDescribe : Route
+        data object TankLabel : Route
+        data object DataList : Route
+        data class DataFile(val path: String) : Route
         data object Clips : Route
         data class Clip(val name: String) : Route
         data object NotFound : Route
@@ -300,6 +407,8 @@ class HttpServer(
         const val PORT = 8081
 
         private const val REQUEST_TIMEOUT_MS = 5_000
+        /** A spoken question is a sentence: anything longer is not one. */
+        private const val MAX_QUESTION = 300
         private const val OUT_BUFFER_BYTES = 64 * 1024
         private const val MAX_LINE = 8 * 1024
         private const val MAX_HEADERS = 100
@@ -321,6 +430,9 @@ class HttpServer(
             413 to "Content Too Large",
         )
 
+        /** The only files the collector may fetch: the tank's finished clips and its training data. */
+        val DATA_PATH = Regex("""tank-video/NODE_\d{8}_\d{6}\.mp4|training/(\d{8}/(\d{6}\.jpg|minutes\.csv)|labels\.jsonl|days\.csv)""")
+
         /** Pure, so the key check is unit-tested. Wrong method is a 404 too. */
         internal fun route(method: String, path: String, key: String): Route {
             val prefix = "/$key/".toByteArray()
@@ -332,17 +444,33 @@ class HttpServer(
             return when {
                 method == "GET" && rest == "" -> Route.Page
                 method == "POST" && rest == "claude" -> Route.Claude
+                method == "POST" && rest == "claude/ask" -> Route.ClaudeAsk
                 method == "POST" && rest == "note" -> Route.Note
                 method == "POST" && rest == "face" -> Route.Face
                 method == "POST" && rest == "say" -> Route.Say
                 method == "POST" && rest == "usage" -> Route.Usage
                 method == "POST" && rest == "task" -> Route.Task
                 method == "POST" && rest == "pc" -> Route.Pc
+                method == "POST" && rest == "server" -> Route.ServerTemp
                 method == "GET" && rest == "cam" -> Route.Cam
                 method == "POST" && rest == "mode" -> Route.Mode
                 method == "GET" && rest == "webcam" -> Route.Webcam
+                method == "GET" && rest == "aquarium" -> Route.Aquarium
                 method == "GET" && rest == "video" -> Route.Video
                 method == "GET" && rest == "audio" -> Route.Audio
+                method == "GET" && rest == "activity" -> Route.Activity
+                method == "POST" && rest == "activity" -> Route.Watch
+                method == "GET" && rest == "tank" -> Route.Tank
+                method == "GET" && rest == "lookup" -> Route.Lookup
+                method == "POST" && rest == "tank" -> Route.TankSetUp
+                method == "POST" && rest == "tank/done" -> Route.TankDone
+                method == "GET" && rest == "tank/photo" -> Route.TankPhoto
+                method == "POST" && rest == "tank/describe" -> Route.TankDescribe
+                method == "POST" && rest == "tank/label" -> Route.TankLabel
+                method == "GET" && rest == "data" -> Route.DataList
+                // The fixed pattern is the path-traversal guard, as for clips.
+                method == "GET" && rest.startsWith("data/") && DATA_PATH.matches(rest.removePrefix("data/")) ->
+                    Route.DataFile(rest.removePrefix("data/"))
                 method == "GET" && rest == "rec/" -> Route.Clips
                 // The fixed name pattern is the path-traversal guard.
                 method == "GET" && rest.startsWith("rec/") && LoopRecorder.CLIP_NAME.matches(clip) -> Route.Clip(clip)

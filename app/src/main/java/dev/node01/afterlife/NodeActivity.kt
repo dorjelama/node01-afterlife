@@ -19,6 +19,7 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import android.util.TypedValue
+import android.hardware.display.DisplayManager
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.View
@@ -32,10 +33,20 @@ import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.security.SecureRandom
 import java.time.Duration
+import java.time.Instant
+import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.LocalTime
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.time.format.TextStyle
 import java.util.Locale
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import kotlin.concurrent.thread
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * The whole of NODE Companion: a face on the desk that notices you, tells you
@@ -71,8 +82,55 @@ class NodeActivity : Activity() {
     private val page by lazy { assets.open("index.html").use { it.readBytes() } }
 
     private val sessions = ClaudeSessions()
+
+    /**
+     * Permission requests whose hooks are held open for "allow" or "deny", by
+     * session, newest last. Main thread only; each future is completed once,
+     * with the answer or with null to let Claude ask on the PC instead.
+     */
+    private val asking = LinkedHashMap<String, CompletableFuture<Boolean?>>()
+
+    /** Set when you tap to answer a waiting request; read on the hooks' connection threads. */
+    @Volatile
+    private var answeringUntilMs = 0L
     private val inbox by lazy { Inbox.decode(prefs.getString(KEY_INBOX, null)) }
     private val tasks by lazy { Tasks.decode(prefs.getString(KEY_TASKS, null)) }
+
+    /** The aquarium NODE looks after; null until one is set up, on the page or by saying a job was done. */
+    private var tank: Tank? = null
+
+    /** The rear camera, during a quick look at the tank to see whether its light is on. */
+    private var tankCam: TankCam? = null
+
+    /** The rear camera on the tank for as long as its light is on. */
+    private var tankWatch: TankWatch? = null
+
+    /** When the tank's light usually comes on and for how long; see [noteLight]. */
+    private var light = LightSchedule()
+
+    /** The water since the last water change, as the camera sees it; see [WaterWatch]. */
+    private var water = WaterWatch()
+    private var watchedMinutes = 0
+    private var darkMinutes = 0
+
+    /** Feedings seen in the watch's minutes of movement; a new one with each watch. */
+    private var feedSpotter = TankLook.FeedSpotter()
+
+    /** What the rear camera last made of the tank, for the model's notes; null before the first look. */
+    private var tankSeen: String? = null
+
+    /** The camera's word that the water looks greener than last week; read by the page's thread too. */
+    @Volatile
+    private var tankGreener = false
+
+    /** Looks in a row with the fish unusually still: one alone could be a fish hiding behind a plant. */
+    private var stillLooks = 0
+
+    /** The model that can see is describing a picture of the tank: one at a time. */
+    private var describing = false
+
+    /** The face is up (not the webcam, not stopped): what a tank look hands the front camera back to. */
+    private var faceOn = false
 
     /** The task list is open over the face until this moment; every touch on it moves it on. */
     private var tasksUntilMs = 0L
@@ -80,6 +138,10 @@ class NodeActivity : Activity() {
     /** Hand tracking, while that mode is on; and when a hand was last seen, to turn it off when none has been. */
     private var hands: HandTracker? = null
     private var handSeenMs = 0L
+
+    /** The camera activities allowed on the page, and the object detector that looks for them while any are. */
+    private val activities by lazy { Activities().apply { watched = Activities.decode(prefs.getString(KEY_WATCH, null)) } }
+    private var objects: ObjectWatcher? = null
 
     /** The corner readouts -- usage, the time, the PC's load -- shown, or swiped away; kept across restarts. */
     private var detailsShown = true
@@ -91,6 +153,7 @@ class NodeActivity : Activity() {
     private var webcam = false
     private var camcorder: Camcorder? = null
     private val webcamPage by lazy { assets.open("webcam.html").use { it.readBytes() } }
+    private val aquariumPage by lazy { assets.open("aquarium.html").use { it.readBytes() } }
     private val recorder by lazy {
         LoopRecorder(getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: File(filesDir, "clips"))
     }
@@ -104,6 +167,11 @@ class NodeActivity : Activity() {
 
     /** The PC's load as it last sent it, and when, in elapsedRealtime: shown only while it keeps coming. */
     private var pc: PcStats? = null
+
+    /** The AI server's CPU temperature, sent every 15 seconds by its cron job. */
+    private var serverTemp: Int? = null
+    private var serverTempAtMs = 0L
+    private var serverHotWarned = false
     private var pcAtMs = NEVER
 
     /** Claude's 5-hour session usage, last sent by the PC's status line; kept across restarts. */
@@ -120,9 +188,10 @@ class NodeActivity : Activity() {
     private var listener: Listener? = null
     private var speaker: Speaker? = null
 
-    /** NODE's own model, once loaded; null with no model file on the phone. See [Rephraser]. */
+    /** NODE's model on the server, while it answers; null while the server is away. See [Rephraser]. */
     private var rephraser: Rephraser? = null
-    private var rephrasing = false
+    /** The model or a lookup is at work: the thinking face is up, and the model takes no new sentence. */
+    private var thinking = false
 
     // The voice assistant.
     private var listening = false
@@ -145,6 +214,14 @@ class NodeActivity : Activity() {
     private var replyText: String? = null
     private var replyUntilMs = 0L
     private var voiceAsleep = false
+
+    /**
+     * Told "be quiet": Claude's chirps and every unprompted line stay silent
+     * until this wall-clock moment -- an hour on, the morning, or [Long.MAX_VALUE]
+     * until "you can talk". In prefs, so a restart does not end it unannounced.
+     */
+    private var quietUntilMs = 0L
+    private val quiet get() = System.currentTimeMillis() < quietUntilMs
 
     /** The language NODE listens for first and last answered in. */
     private var voiceLang = Lang.EN
@@ -181,6 +258,14 @@ class NodeActivity : Activity() {
     /** The last finger down or up on the screen, to tell a tap's jolt from a knock on the desk. */
     private var touchAtMs = NEVER
     private var petAtMs = NEVER
+
+    /** NODE's last answer to a question, as (question, answer), for "that's wrong"; and when it was said. */
+    private var answered: Pair<String, String>? = null
+    private var answeredAtMs = NEVER
+
+    /** What "did you mean ...?" offered last, for a "yes"; and when. */
+    private var suggested: String? = null
+    private var suggestedAtMs = NEVER
     private var undimUntilMs = 0L
     private var tappedUrl = ""
     private var shownNote: Inbox.Note? = null
@@ -217,33 +302,44 @@ class NodeActivity : Activity() {
         configureWindow()
         kiosk()
         loadRephraser()
+        tank = Tank.decode(prefs.getString(KEY_TANK, null))
+        light = LightSchedule.decode(prefs.getString(KEY_LIGHT, null))
+        water = WaterWatch.decode(prefs.getString(KEY_WATER, null))
     }
 
-    /** Loads NODE's own model, if one has been pushed to the phone, off the main thread: it takes seconds. */
+    /**
+     * Finds NODE's model on the server, off the main thread: it takes seconds. While the server is away
+     * -- the laptop off, or a call just failed -- it is tried again every [MODEL_RETRY_MS].
+     */
     private fun loadRephraser() {
-        val dir = getExternalFilesDir(null) ?: return
         thread(name = "node-model", isDaemon = true) {
-            val started = SystemClock.elapsedRealtime()
-            val loaded = Rephraser.open(dir, cacheDir) ?: return@thread
-            Log.d(TAG, "model: loaded in ${SystemClock.elapsedRealtime() - started} ms")
-            val warm = SystemClock.elapsedRealtime()
-            // A fixed sentence, not something said, so its rewrite can be logged.
-            val rewrite = loaded.rephrase(Rephraser.WARM_UP)
-            Log.d(TAG, "model: warm-up \"${Rephraser.WARM_UP}\" -> \"$rewrite\" in ${SystemClock.elapsedRealtime() - warm} ms")
-            mainExecutor.execute { if (isDestroyed) loaded.close() else rephraser = loaded }
+            val model = Rephraser()
+            var up = false
+            while (!isDestroyed) {
+                if (!up || !model.reachable) {
+                    val warm = SystemClock.elapsedRealtime()
+                    // A fixed sentence, not something said, so its rewrite can be logged.
+                    val rewrite = model.rephrase(Rephraser.WARM_UP)
+                    val now = model.reachable
+                    if (now != up) {
+                        Log.d(TAG, "model: " + if (now) "warm-up \"${Rephraser.WARM_UP}\" -> \"$rewrite\" in " +
+                            "${SystemClock.elapsedRealtime() - warm} ms" else "server not answering")
+                    }
+                    up = now
+                    mainExecutor.execute {
+                        rephraser = model.takeIf { now }
+                        reevaluate()
+                    }
+                }
+                Thread.sleep(MODEL_RETRY_MS)
+            }
         }
-    }
-
-    override fun onDestroy() {
-        // Waits for a sentence in progress, on its own thread, rather than holding up the main one.
-        rephraser?.let { r -> thread(name = "node-model-close", isDaemon = true) { r.close() } }
-        rephraser = null
-        super.onDestroy()
     }
 
     override fun onStart() {
         super.onStart()
         registerReceiver(batteryWatch, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        getSystemService(DisplayManager::class.java).registerDisplayListener(rotationWatch, null)
         wifiLock?.acquire()
         startServer()
         val missing = PERMISSIONS.filterNot(::granted)
@@ -273,6 +369,7 @@ class NodeActivity : Activity() {
         chirp.start()
         startSenses()
         voiceLang = runCatching { Lang.valueOf(prefs.getString(KEY_VOICE_LANG, null) ?: "") }.getOrDefault(Lang.EN)
+        quietUntilMs = prefs.getLong(KEY_QUIET_UNTIL, 0L)
         usage = SessionUsage.decode(prefs.getString(KEY_USAGE, null))
         detailsShown = prefs.getBoolean(KEY_DETAILS, true)
         // Where it already stood at startup is not news: note it without saying it.
@@ -284,8 +381,351 @@ class NodeActivity : Activity() {
         } else {
             problem = getString(R.string.status_no_permission)
         }
+        faceOn = true
+        statusView.postDelayed(lookAtTank, TANK_FIRST_MS)
         reevaluate()
     }
+
+    /**
+     * Every [TANK_EVERY_MS], with a tank set up and the rear camera not already on it: a few seconds' look
+     * ([TankCam]) to see whether the tank's light is on. If it is, the rear camera stays on the tank ([TankWatch])
+     * until the light goes off. The front camera carries on throughout: this phone runs both at once.
+     */
+    private val lookAtTank = object : Runnable {
+        override fun run() {
+            statusView.postDelayed(this, TANK_EVERY_MS)
+            if (tank != null) checkLight()
+            if (tank == null || tankCam != null || tankWatch != null) return
+            val cam = TankCam(this@NodeActivity, displayDegrees(), ::onTankLook)
+            tankCam = cam
+            cam.start()
+        }
+    }
+
+    private fun statsOf(look: TankCam.Look) = TankLook.Stats(
+        TankLook.brightness(look.frames.first()), TankLook.green(look.argb), TankLook.motion(look.frames),
+        TankLook.clarity(look.frames.first()), TankLook.plants(look.argb), TankLook.movers(look.frames, TankCam.SMALL_WIDTH),
+    )
+
+    /** The days so far, oldest first, from `days.csv`. Blocking. */
+    private fun tankDays(): List<TankDay> = getExternalFilesDir(TRAINING)?.let { File(it, DAYS) }?.takeIf { it.isFile }
+        ?.let { runCatching { it.readLines() }.getOrNull() }.orEmpty().mapNotNull(TankDay::decode)
+
+    /** Each of the last [days] days in words, against the week before it. Blocking. */
+    private fun dayLines(days: Int): List<String> {
+        val all = tankDays()
+        return all.indices.toList().takeLast(days).map { i -> all[i].describe(TankDay.usual(all.subList(maxOf(0, i - 7), i))) }
+    }
+
+    /** Today's row of `days.csv`, from today's minutes so far and its feeds. Blocking. */
+    private fun keepDay(now: LocalDateTime, feeds: Int) {
+        val root = getExternalFilesDir(TRAINING) ?: return
+        runCatching {
+            val minutes = File(File(root, now.format(DAY_NAME)), "minutes.csv").takeIf { it.isFile }?.readLines().orEmpty()
+                // Only rows with every number: ones kept before clarity and plants were measured would read as 0.
+                .drop(1).filter { it.count { c -> c == ',' } == CSV_HEADER.count { c -> c == ',' } }
+                .mapNotNull { TankLook.decode(it.substringAfter(',')) }
+            val day = TankDay.of(now.toLocalDate(), minutes, feeds) ?: return
+            val file = File(root, DAYS)
+            val rows = if (file.isFile) file.readLines() else emptyList()
+            file.writeText(TankDay.upsert(rows, day).joinToString("\n", postfix = "\n"))
+        }.onFailure { Log.e(TAG, "tank: day not kept: ${it.message}") }
+    }
+
+    /** A quick look is over: measured and kept like a minute's watching, and the watch started if the light is on. */
+    private fun onTankLook(look: TankCam.Look?) {
+        tankCam = null
+        if (!faceOn) return
+        if (look == null || look.frames.isEmpty()) {
+            Log.d(TAG, "tank: no look")
+            return
+        }
+        measure(look, compare = true)
+        val lit = TankLook.brightness(look.frames.first()) >= TankLook.LIGHTS_ON
+        noteLight(lit, LocalDateTime.now())
+        if (lit) startTankWatch()
+    }
+
+    /**
+     * The tank's light seen [lit] or not at [at]. A change from what NODE last knew is a light coming on or going
+     * off, learnt into the schedule; with nothing known, as after a restart, it is only noted, so a light already
+     * on is never taken for one that just came on.
+     */
+    private fun noteLight(lit: Boolean, at: LocalDateTime) {
+        val known = prefs.getString(KEY_LIGHT_STATE, null)?.let { it == "on" }
+        prefs.edit().putString(KEY_LIGHT_STATE, if (lit) "on" else "off").apply()
+        if (known == null || known == lit) return
+        light = if (lit) light.on(at) else light.off(at)
+        prefs.edit().putString(KEY_LIGHT, light.encode()).apply()
+        tankLog("light " + (if (lit) "on" else "off") + " at " + at.format(CLOCK_FORMAT))
+    }
+
+    /** Once a day each: the light has not come on an hour past its usual time, or has stayed on far too long. */
+    private fun checkLight() {
+        val now = LocalDateTime.now()
+        val today = now.toLocalDate().toString()
+        val wall = System.currentTimeMillis()
+        fun raise(key: String, words: String) {
+            if (prefs.getString(key, null) == today) return
+            prefs.edit().putString(key, today).apply()
+            inbox.add(words, 0L, wall, Inbox.Kind.NOTE)
+            saveInbox()
+            tankLog(words)
+            reevaluate()
+        }
+        if (light.late(now)) raise(KEY_LIGHT_LATE, TANK_LIGHT_LATE)
+        if (light.tooLong(now)) raise(KEY_LIGHT_LONG, TANK_LIGHT_LONG)
+    }
+
+    /** The rear camera on the tank until its light goes off. A failure is logged and left to the next quick look. */
+    private fun startTankWatch() {
+        if (tankWatch != null || !faceOn || tank == null) return
+        val dir = getExternalFilesDir(TANK_VIDEO) ?: return
+        lateinit var watch: TankWatch
+        watch = TankWatch(
+            this, webcamVideo, displayDegrees(), dir,
+            onMinute = { if (tankWatch === watch) onTankMinute(it) },
+            onError = { reason ->
+                if (tankWatch === watch) {
+                    Log.e(TAG, "tank: watch failed: $reason")
+                    stopTankWatch()
+                }
+            },
+        )
+        tankWatch = watch
+        darkMinutes = 0
+        watchedMinutes = 0
+        feedSpotter = TankLook.FeedSpotter()
+        try {
+            watch.start()
+            Log.d(TAG, "tank: watching")
+        } catch (e: Exception) {
+            Log.e(TAG, "tank: cannot watch: ${e.message}")
+            stopTankWatch()
+        }
+    }
+
+    private fun stopTankWatch() {
+        val watch = tankWatch ?: return
+        tankWatch = null
+        watch.stop()
+        Log.d(TAG, "tank: watch stopped")
+    }
+
+    /**
+     * A minute of watching: kept for training, compared every [COMPARE_EVERY] minutes, and the watch ended once
+     * the light has been off for [DARK_MINUTES].
+     */
+    private fun onTankMinute(look: TankCam.Look) {
+        watchedMinutes++
+        if (feedSpotter.minute(TankLook.motion(look.frames))) onFeedingSeen()
+        measure(look, compare = watchedMinutes % COMPARE_EVERY == 0)
+        darkMinutes = if (TankLook.brightness(look.frames.first()) < TankLook.LIGHTS_ON) darkMinutes + 1 else 0
+        if (darkMinutes >= DARK_MINUTES) {
+            noteLight(false, LocalDateTime.now().minusMinutes(DARK_MINUTES.toLong()))
+            stopTankWatch()
+        }
+    }
+
+    /**
+     * A look's numbers, off the main thread: kept with its picture as training data, and when [compare], set
+     * against the week's looks for the water greening or the fish going still, and logged as one of them.
+     */
+    private fun measure(look: TankCam.Look, compare: Boolean) {
+        val dir = getExternalFilesDir(null) ?: return
+        val today = LocalDate.now()
+        val fedToday = tank?.feeds?.count { java.time.Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()).toLocalDate() == today } ?: 0
+        thread(name = "node-tank-look", isDaemon = true) {
+            val now = LocalDateTime.now()
+            val stats = statsOf(look)
+            keepTraining(now, look.jpeg, stats)
+            if (!compare) return@thread
+            keepDay(now, fedToday)
+            val past = File(dir, TANK_STATS).takeIf { it.isFile }?.let { runCatching { it.readLines() }.getOrNull() }.orEmpty()
+                .mapNotNull { TankLook.decode(it.drop(STAMP_CHARS)) }
+            val greener = TankLook.greener(stats, past)
+            val still = TankLook.still(stats, past)
+            AskedLog.add(dir, now, stats.encode(), TANK_STATS)
+            Log.d(TAG, "tank: look ${stats.encode()} greener=$greener still=$still")
+            mainExecutor.execute {
+                // The water against itself just after the last change: turning faster than usual wants a change sooner.
+                val wall = System.currentTimeMillis()
+                var turning = false
+                if (stats.lightsOn) {
+                    water = water.look(stats.green, stats.clarity, wall)
+                    prefs.edit().putString(KEY_WATER, water.encode()).apply()
+                    turning = water.faster(stats.green, stats.clarity, wall)
+                    if (turning && prefs.getString(KEY_WATER_RAISED, null) != LocalDate.now().toString()) {
+                        prefs.edit().putString(KEY_WATER_RAISED, LocalDate.now().toString()).apply()
+                        inbox.add(TANK_WATER_FASTER, 0L, wall, Inbox.Kind.NOTE)
+                        saveInbox()
+                        tankLog("the water is turning faster than usual since the last change")
+                        reevaluate()
+                    }
+                }
+                tankSeen = TankLook.describe(stats, greener || turning, still) +
+                    if (turning) " Since the last water change it is greening or clouding faster than usual." else ""
+                tankGreener = greener || turning
+                // Once a day, at the first lit look: the picture to the model that can see.
+                val today = LocalDate.now().toString()
+                if (stats.lightsOn && prefs.getString(KEY_TANK_AI_DAY, null) != today) {
+                    prefs.edit().putString(KEY_TANK_AI_DAY, today).apply()
+                    onTankDescribe()
+                }
+                stillLooks = if (still) stillLooks + 1 else 0
+                if (stillLooks == STILL_LOOKS) {
+                    inbox.add(TANK_STILL_NOTE, 0L, System.currentTimeMillis(), Inbox.Kind.NOTE)
+                    saveInbox()
+                    tankLog("the fish looked unusually still")
+                    reevaluate()
+                }
+            }
+        }
+    }
+
+    /**
+     * [photo] described by the model that can see, on the server: a minute or two, on a thread of its own. Kept
+     * as the tank's description and as a training label, logged, and read by the model's notes and the page.
+     * Never an alert by itself.
+     */
+    private fun describeTank(photo: File) {
+        val model = rephraser?.takeIf { it.reachable }
+        if (model == null || describing) {
+            Log.d(TAG, "tank: not described: " + if (describing) "already describing" else "the server is away")
+            return
+        }
+        describing = true
+        thread(name = "node-tank-describe", isDaemon = true) {
+            val started = SystemClock.elapsedRealtime()
+            val words = runCatching { photo.readBytes() }.getOrNull()?.let { model.describe(it) }
+            Log.d(TAG, "tank: described in ${SystemClock.elapsedRealtime() - started} ms: ${words != null}")
+            if (words != null) addLabel(photo, "ai", words)
+            mainExecutor.execute {
+                describing = false
+                if (words == null) return@execute
+                prefs.edit().putString(KEY_TANK_AI, LocalDateTime.now().format(AI_STAMP) + "  " + words).apply()
+                tankLog("described: $words")
+            }
+        }
+    }
+
+    /**
+     * From the page: a fresh picture of the tank, now -- from the rear camera if it is watching, else a quick look
+     * -- kept with the training pictures, so it is the newest one there for your label, then described.
+     */
+    private fun onTankCapture() {
+        val watch = tankWatch
+        when {
+            watch != null -> watch.capture { if (tankWatch === watch) captured(it) }
+            tankCam == null -> TankCam(this, displayDegrees()) { look ->
+                tankCam = null
+                if (faceOn && look != null && look.frames.isNotEmpty()) captured(look) else Log.d(TAG, "tank: no picture")
+            }.also { tankCam = it }.start()
+            else -> Log.d(TAG, "tank: already looking")
+        }
+    }
+
+    /** A picture taken on request: measured, kept, and then described. */
+    private fun captured(look: TankCam.Look) {
+        thread(name = "node-tank-capture", isDaemon = true) {
+            val stats = statsOf(look)
+            val photo = keepTraining(LocalDateTime.now(), look.jpeg, stats) ?: return@thread
+            Log.d(TAG, "tank: captured ${photo.name}")
+            mainExecutor.execute { describeTank(photo) }
+        }
+    }
+
+    /** Describe the newest picture now: for the day's first lit look. */
+    private fun onTankDescribe() {
+        thread(name = "node-tank-photo", isDaemon = true) {
+            val photo = newestPhoto() ?: return@thread
+            mainExecutor.execute { describeTank(photo) }
+        }
+    }
+
+    /**
+     * From the page's TRAINING section: what is really in the newest picture, or what is wrong with it, kept
+     * beside it as a label. The latest also goes into the notes the model answers "how is the tank?" from.
+     */
+    private fun onTankLabel(text: String) {
+        val words = Inbox.clean(text, MAX_LABEL) ?: return
+        prefs.edit().putString(KEY_TANK_NOTE, LocalDateTime.now().format(AI_STAMP) + "  " + words).apply()
+        thread(name = "node-tank-label", isDaemon = true) {
+            newestPhoto()?.let { addLabel(it, "you", words) }
+            tankLog("you said: $words")
+        }
+    }
+
+    /**
+     * A minute's picture and numbers into the training folder: one folder a day, `HHmmss.jpg` and a
+     * `minutes.csv` row per picture; days older than [TRAINING_DAYS] go. The picture's file, or null if it could
+     * not be kept. Blocking.
+     */
+    private fun keepTraining(now: LocalDateTime, jpeg: ByteArray, stats: TankLook.Stats): File? {
+        val root = getExternalFilesDir(TRAINING) ?: return null
+        return runCatching {
+            val day = File(root, now.format(DAY_NAME)).apply { mkdirs() }
+            val name = now.format(PHOTO_NAME) + ".jpg"
+            val photo = File(day, name).apply { writeBytes(jpeg) }
+            val csv = File(day, "minutes.csv")
+            if (!csv.exists()) {
+                csv.writeText(CSV_HEADER + "\n")
+            } else if (csv.useLines { it.first() } != CSV_HEADER) {
+                // A day begun before the newer numbers were kept gets the new header, once.
+                csv.writeText(CSV_HEADER + "\n" + csv.readText().substringAfter('\n'))
+            }
+            csv.appendText("$name,${stats.encode().replace(' ', ',')}\n")
+            val oldest = now.toLocalDate().minusDays(TRAINING_DAYS).format(DAY_NAME)
+            root.listFiles { f -> f.isDirectory && DAY_DIR.matches(f.name) && f.name < oldest }?.forEach { it.deleteRecursively() }
+            photo
+        }.onFailure { Log.e(TAG, "tank: training data not kept: ${it.message}") }.getOrNull()
+    }
+
+    /** One label, as a JSON line in the training folder's `labels.jsonl`: which picture, who says so, and what. Blocking. */
+    private fun addLabel(photo: File, from: String, text: String) {
+        val root = getExternalFilesDir(TRAINING) ?: return
+        val line = JSONObject().put("at", LocalDateTime.now().format(AI_STAMP)).put("photo", "${photo.parentFile?.name}/${photo.name}")
+            .put("from", from).put("text", text).toString()
+        runCatching { File(root, LABELS).appendText(line + "\n") }.onFailure { Log.e(TAG, "tank: label not kept: ${it.message}") }
+    }
+
+    /** The newest picture of the tank, or null before the first. Blocking. */
+    private fun newestPhoto(): File? = getExternalFilesDir(TRAINING)
+        ?.listFiles { f -> f.isDirectory && DAY_DIR.matches(f.name) }?.sortedByDescending { it.name }
+        ?.firstNotNullOfOrNull { day -> day.listFiles { f -> f.name.endsWith(".jpg") }?.maxByOrNull { it.name } }
+
+    /**
+     * For DJSERVER's collector, on a server thread: the tank's finished clips, the labels, and the training files
+     * of today and yesterday -- older ones it has fetched already -- each with its size, so a file that grew is
+     * fetched again.
+     */
+    private fun dataList(): String {
+        val files = JSONArray()
+        fun add(path: String, f: File) {
+            files.put(JSONObject().put("path", path).put("size", f.length()))
+        }
+        getExternalFilesDir(TANK_VIDEO)?.listFiles { f -> LoopRecorder.CLIP_NAME.matches(f.name) }
+            ?.forEach { add("tank-video/${it.name}", it) }
+        getExternalFilesDir(TRAINING)?.let { root ->
+            File(root, LABELS).takeIf { it.isFile }?.let { add("training/$LABELS", it) }
+            File(root, DAYS).takeIf { it.isFile }?.let { add("training/$DAYS", it) }
+            val since = LocalDate.now().minusDays(1).format(DAY_NAME)
+            root.listFiles { f -> f.isDirectory && DAY_DIR.matches(f.name) && f.name >= since }?.forEach { day ->
+                day.listFiles { f -> f.isFile }?.forEach { add("training/${day.name}/${it.name}", it) }
+            }
+        }
+        return JSONObject().put("files", files).toString()
+    }
+
+    /** One of [dataList]'s files, by a path HttpServer.DATA_PATH has already checked; null if it is gone. */
+    private fun dataFile(path: String): File? {
+        val top = path.substringBefore('/')
+        val root = getExternalFilesDir(if (top == "training") TRAINING else TANK_VIDEO) ?: return null
+        return File(root, path.substringAfter('/')).takeIf { it.isFile }
+    }
+
+    /** The newest picture's bytes, for the page; on a server thread. */
+    private fun tankPhoto(): ByteArray? = newestPhoto()?.let { runCatching { it.readBytes() }.getOrNull() }
 
     override fun onRequestPermissionsResult(
         requestCode: Int,
@@ -307,8 +747,11 @@ class NodeActivity : Activity() {
     override fun onStop() {
         server?.stop()
         server = null
+        asking.values.forEach { it.complete(null) }
+        asking.clear()
         wifiLock?.release()
         unregisterReceiver(batteryWatch)
+        getSystemService(DisplayManager::class.java).unregisterDisplayListener(rotationWatch)
         battery = null
         // Finalizes the clip in progress, so leaving NODE never costs footage.
         stopWebcam()
@@ -322,6 +765,11 @@ class NodeActivity : Activity() {
     }
 
     private fun stopFace() {
+        faceOn = false
+        statusView.removeCallbacks(lookAtTank)
+        tankCam?.cancel()
+        tankCam = null
+        stopTankWatch()
         stopHands()
         stopPresence()
         senses?.stop()
@@ -486,6 +934,16 @@ class NodeActivity : Activity() {
             saveInbox()
             note = inbox.due(System.currentTimeMillis())
         }
+        // An overdue aquarium job, once a day, as a note: only while you are here to see it, and never over another.
+        val wall = System.currentTimeMillis()
+        if (note == null && present && !dark) tank?.toRaise(wall)?.let { job ->
+            tank = tank?.raised(job, wall)
+            saveTank()
+            inbox.add(Assistant.tankDue(job, voiceLang), 0L, wall, Inbox.Kind.NOTE)
+            saveInbox()
+            tankLog("reminded: " + Tank.JOB_NAMES.getValue(job).lowercase())
+            note = inbox.due(wall)
+        }
         if (note != null && note != shownNote) announce(note)
         shownNote = note
         if (replyText != null && now > replyUntilMs) replyText = null
@@ -505,7 +963,7 @@ class NodeActivity : Activity() {
                 note = note?.text,
                 listening = listening,
                 heard = heard,
-                thinking = rephrasing,
+                thinking = thinking,
                 reply = replyText,
                 voiceAsleep = voiceAsleep,
                 battery = battery,
@@ -528,6 +986,7 @@ class NodeActivity : Activity() {
         face.showTime(if (nightClock || !detailsShown) null else time)
         // A script that has stopped sending leaves nothing behind on the face.
         face.showPc(pc?.takeIf { detailsShown && now - pcAtMs <= PC_FRESH_MS })
+        face.showStatus(detailsShown, quiet, rephraser != null, serverTemp?.takeIf { now - serverTempAtMs <= SERVER_TEMP_FRESH_MS })
         // Nobody's hand for a while: back to the face, and the model unloaded, so the phone stays cool.
         if (hands != null && now - handSeenMs > HANDS_IDLE_MS) stopHands()
         if (taskList.visibility == View.VISIBLE && now >= tasksUntilMs) closeTasks()
@@ -570,7 +1029,7 @@ class NodeActivity : Activity() {
      * and none is; stops one that should not. Each session ends by itself after
      * a sentence or a silence, and the next reevaluate starts another.
      *
-     * Does nothing while [WAKE] is off, which is how NODE ships: you tap or wave.
+     * Does nothing while [WAKE] is off: then you tap or wave.
      */
     private fun keepWakeListening(now: Long) {
         val sp = speaker
@@ -711,19 +1170,22 @@ class NodeActivity : Activity() {
 
     /**
      * A short spoken line for [moment], after any chirp has finished. Silent
-     * when talk is off, the room is dark, NODE is listening, or it spoke too
+     * when talk is off, NODE is listening, the room is dark (urgent lines
+     * excepted: Claude needing you or finishing speaks at night), or it spoke too
      * recently ([Chatter] decides). Small talk is dropped while something is
-     * being said; an urgent line waits its turn. True if it spoke.
+     * being said; an urgent line waits its turn. [instead], when given, is said
+     * in place of the moment's own line, in English. True if it spoke.
      */
-    private fun chat(moment: Moment): Boolean {
+    private fun chat(moment: Moment, instead: String? = null): Boolean {
         val sp = speaker ?: return false
-        if (!TALK || dark || listening) return false
+        if (!TALK || quiet || listening || (dark && !moment.urgent)) return false
         if (sp.busy && !moment.urgent) return false
         // Nepali small talk needs a Nepali voice; English is installed on the phone.
-        val lang = if (sp.canSpeak(voiceLang)) voiceLang else Lang.EN
+        val lang = if (instead == null && sp.canSpeak(voiceLang)) voiceLang else Lang.EN
         if (!sp.canSpeak(lang)) return false
-        val words = chatter.line(moment, lang, SystemClock.elapsedRealtime()) ?: return false
-        Log.d(TAG, "chat: $moment")
+        val line = chatter.line(moment, lang, SystemClock.elapsedRealtime()) ?: return false
+        val words = instead ?: line
+        Log.d(TAG, "chat: $moment${if (instead != null) ", in its own words" else ""}")
         pauseWake(SPEAK_AFTER_CHIRP_MS + SPEECH_START_MS)
         statusView.postDelayed({ speaker?.say(words, lang, after = moment.urgent) }, SPEAK_AFTER_CHIRP_MS)
         return true
@@ -733,19 +1195,28 @@ class NodeActivity : Activity() {
      * The morning's one line, behind "Good morning". The weather is fetched on
      * a thread of its own with a short timeout, and the briefing is spoken
      * whether or not it arrives -- a morning hello must never wait on a
-     * network. Dropped entirely if the room went dark or you started talking
-     * in the meantime.
+     * network. With the model, in English, the weather, what is due today and
+     * the open tasks become one friendly sentence, with the thinking face up
+     * while it is written. Dropped entirely if the room went dark or you
+     * started talking in the meantime.
      */
     private fun brief() {
         val waiting = inbox.size
+        val model = rephraser?.takeIf { it.reachable && voiceLang == Lang.EN && !thinking }
+        // Gathered here: the inbox and the tasks are main-thread only.
+        val day = if (model != null) dayNotes() else null
+        if (model != null) thinking = true
         thread(name = "node-weather", isDaemon = true) {
             val weather = Weather.fetch()
+            val friendly = model?.brief(listOfNotNull(day, weather?.let { "Weather: " + Weather.describe(it, false, Lang.EN) }).joinToString(" "))
             // Not before the "Good morning" posted with this delay: it would cut the briefing off.
             statusView.postDelayed({
+                if (model != null) thinking = false
                 val sp = speaker ?: return@postDelayed
-                if (!TALK || dark || listening) return@postDelayed
+                if (!TALK || dark || listening) return@postDelayed reevaluate()
                 val lang = if (sp.canSpeak(voiceLang)) voiceLang else Lang.EN
-                val words = Assistant.briefing(LocalDateTime.now(), waiting, lang, weather?.let { Weather.describe(it, lang) })
+                val words = friendly?.takeIf { lang == Lang.EN }
+                    ?: Assistant.briefing(LocalDateTime.now(), waiting, lang, weather?.let { Weather.describe(it.now, lang) })
                 replyText = words
                 replyUntilMs = SystemClock.elapsedRealtime() + REPLY_MS
                 pauseWake(SPEECH_START_MS)
@@ -754,6 +1225,23 @@ class NodeActivity : Activity() {
                 reevaluate()
             }, SPEAK_AFTER_CHIRP_MS)
         }
+    }
+
+    /** Today, for the model's morning greeting: the time, what is due before midnight, and the open tasks. */
+    private fun dayNotes(): String {
+        val now = LocalDateTime.now()
+        val clock = DateTimeFormatter.ofPattern("h:mm a", Locale.US)
+        val due = inbox.all.filter { it.kind != Inbox.Kind.TIMER }
+            .map { it to LocalDateTime.ofInstant(Instant.ofEpochMilli(it.dueMs), ZoneId.systemDefault()) }
+            .filter { (_, at) -> at.toLocalDate() == now.toLocalDate() }
+            .joinToString("; ") { (note, at) -> "${note.text} at ${at.format(clock)}" }
+        val open = tasks.all.map { it.title }
+        return listOfNotNull(
+            "It is ${now.format(clock)} on ${now.dayOfWeek.getDisplayName(TextStyle.FULL, Locale.US)}.",
+            due.ifEmpty { null }?.let { "You have today: $it." },
+            open.takeIf { it.isNotEmpty() }?.let { "Your open tasks: ${it.take(BRIEF_TASKS).joinToString(", ")}" +
+                (if (it.size > BRIEF_TASKS) " and ${it.size - BRIEF_TASKS} more." else ".") },
+        ).joinToString(" ")
     }
 
     /** From the page: an [Act] to play, or an [Expression] to hold for a few seconds. Anything else is ignored. */
@@ -810,6 +1298,8 @@ class NodeActivity : Activity() {
     private fun canListen() = granted(Manifest.permission.RECORD_AUDIO) && listener?.available == true
 
     private fun startListening() {
+        // Tapped to answer Claude: keep its request open while you speak.
+        if (asking.isNotEmpty()) answeringUntilMs = SystemClock.elapsedRealtime() + ANSWER_GRACE_MS
         // A background session holds the recognizer: end it before starting this one.
         if (wakeSession) {
             listener?.cancel()
@@ -902,56 +1392,35 @@ class NodeActivity : Activity() {
     }
 
     /**
-     * Acts on a spoken sentence, then answers it on screen and aloud. An English
-     * sentence the keywords miss goes once to NODE's own model, if it has one,
-     * with the thinking face up meanwhile. Its rewrite comes back here
-     * [rephrased]; a question it is answered from Wikipedia instead.
+     * Acts on a spoken sentence, then answers it on screen and aloud. Two
+     * requests in one sentence are both done and answered together. The news
+     * and the weather are looked up first. An English sentence the keywords
+     * miss goes once to NODE's own model, if it has one: see [think].
      */
-    private fun answer(text: String, rephrased: Boolean = false) {
-        val command = Assistant.parse(text)
-        var lang = Assistant.langOf(text)
-        val model = rephraser
-        if (command == Command.Unknown && !rephrased && lang == Lang.EN && model != null && !rephrasing) {
-            rephrasing = true
-            reevaluate()
-            thread(name = "node-rephrase", isDaemon = true) {
-                val started = SystemClock.elapsedRealtime()
-                val rewrite = model.rephrase(text)
-                // A question is searched as it was said: having the model repeat it would cost seconds.
-                // A rewrite that is no command is taken as one too: the model sometimes rewords a question.
-                val question = if (rewrite != null && (Rephraser.asks(rewrite) || Assistant.parse(rewrite) == Command.Unknown)) text else null
-                val rewritten = SystemClock.elapsedRealtime()
-                // Only a question goes online, and only as a search: the answer is written here, on the phone.
-                val notes = question?.let { Lookup.notes(it) }
-                val searched = SystemClock.elapsedRealtime()
-                val reply = if (question != null && notes != null) model.answer(question, notes) else null
-                val outcome = when {
-                    question == null -> if (rewrite == null) "no rewrite" else "rewrite"
-                    reply != null -> "answer"
-                    notes != null -> "notes without an answer"
-                    else -> "nothing found"
-                }
-                val tookMs = SystemClock.elapsedRealtime() - started
-                // Logcat gets how long; what was said and made of it goes to the week-long asked.log.
-                Log.d(TAG, "model: $outcome in $tookMs ms " +
-                    "(rewrite ${rewritten - started}, search ${searched - rewritten}, answer ${SystemClock.elapsedRealtime() - searched})")
-                val made = when {
-                    question == null -> rewrite?.let { "\"$it\"" } ?: "UNKNOWN"
-                    reply != null -> "ASK -> \"$reply\""
-                    else -> "ASK -> $outcome"
-                }
-                getExternalFilesDir(null)?.let { AskedLog.add(it, LocalDateTime.now(), "\"$text\" -> $made (${tookMs / 100 / 10.0} s)") }
-                mainExecutor.execute {
-                    rephrasing = false
-                    if (isDestroyed) return@execute
-                    if (question == null) return@execute answer(rewrite ?: text, rephrased = true)
-                    if (reply != null) face.play(Act.NOD)
-                    say(reply ?: Assistant.NOT_FOUND, Lang.EN, speak = true)
-                    reevaluate()
-                }
-            }
-            return
+    private fun answer(spoken: String, rephrased: Boolean = false) {
+        // "When is Barcelona's next match, Pookie": the question, without its name.
+        val text = if (rephrased) spoken else Assistant.unnamed(spoken)
+        if (asking.isNotEmpty() && !rephrased) Assistant.allowOrDeny(text)?.let { return answerClaude(it, Assistant.langOf(text)) }
+        // "Yes" to "did you mean ...?" does it; "no" lets it go.
+        val offer = suggested?.takeIf { !rephrased && SystemClock.elapsedRealtime() - suggestedAtMs < SUGGEST_WITHIN_MS }
+        if (offer != null) Assistant.allowOrDeny(text)?.let { yes ->
+            suggested = null
+            if (yes) return answer(offer, rephrased = true)
+            val lang = Assistant.langOf(text)
+            say(if (lang == Lang.NE) "हुन्छ।" else "OK.", lang, speak = true)
+            return reevaluate()
         }
+        // "Set a timer for 10 minutes and remind me at 5 to call mum": both, answered as one.
+        val said = (if (rephrased) null else Assistant.split(text)) ?: listOf(text)
+        val commands = said.map { Assistant.parse(it) }
+        val command = commands.first()
+        var lang = Assistant.langOf(text)
+        // Not after a call that just failed: keywords only until the server answers again.
+        val model = rephraser?.takeIf { it.reachable }
+        if (said.size == 1 && command == Command.Unknown && !rephrased && lang == Lang.EN && model != null && !thinking) {
+            return think(text, model)
+        }
+        if (command is Command.News || command is Command.Weather) return lookUp(command, lang)
         val wall = System.currentTimeMillis()
         val now = SystemClock.elapsedRealtime()
         val facts = Assistant.Facts(
@@ -963,63 +1432,298 @@ class NodeActivity : Activity() {
             usagePercent = usage?.shownAt(wall),
             usageResetsInMs = usage?.resetsAtMs?.minus(wall)?.takeIf { it > 0 },
             stopwatchMs = prefs.getLong(KEY_STOPWATCH, 0L).takeIf { it > 0 }?.let { wall - it }?.takeIf { it >= 0 },
+            tank = tank,
+            answered = answered != null && now - answeredAtMs < WRONG_WITHIN_MS,
+            upcoming = inbox.all.toList(),
         )
-        when (command) {
-            is Command.Timer -> command.ms?.let { inbox.add(Assistant.timeUp(lang), it, wall, Inbox.Kind.TIMER) }
-            is Command.Focus -> inbox.add(Assistant.focusDone(lang), command.ms, wall, Inbox.Kind.TIMER)
-            Command.CancelTimer -> inbox.cancelTimers(wall)
-            is Command.Remind -> inbox.add(command.text, command.ms, wall, Inbox.Kind.REMINDER)
-            is Command.RemindAt -> {
-                val due = Assistant.dueAt(facts.now, command.hour, command.minute, command.exact)
-                inbox.add(command.text, Duration.between(facts.now, due).toMillis(), wall, Inbox.Kind.REMINDER)
+        if (said.size == 1 && command == Command.TankStatus && lang == Lang.EN && model != null && !thinking) {
+            return tankStatus(text, model, facts)
+        }
+        val replies = commands.map { c ->
+            when (c) {
+                is Command.Timer -> c.ms?.let { inbox.add(Assistant.timeUp(lang), it, wall, Inbox.Kind.TIMER) }
+                is Command.Focus -> inbox.add(Assistant.focusDone(lang), c.ms, wall, Inbox.Kind.TIMER)
+                Command.CancelTimer -> inbox.cancelTimers(wall)
+                is Command.CancelReminder -> inbox.cancel(c.topic, c.alarm)
+                is Command.Remind -> inbox.add(c.text, c.ms, wall, Inbox.Kind.REMINDER)
+                is Command.RemindAt -> {
+                    val due = Assistant.dueAt(facts.now, c)
+                    inbox.add(c.text, Duration.between(facts.now, due).toMillis(), wall, Inbox.Kind.REMINDER)
+                }
+                is Command.Alarm -> {
+                    val due = Assistant.dueAt(facts.now, c)
+                    inbox.add(Assistant.wakeUp(lang), Duration.between(facts.now, due).toMillis(), wall, Inbox.Kind.ALARM)
+                }
+                // Wall-clock, and in prefs, so it keeps counting through a screen off.
+                Command.StopwatchStart -> prefs.edit().putLong(KEY_STOPWATCH, wall).apply()
+                is Command.Volume -> adjustVolume(c.up)
+                is Command.Quiet -> {
+                    quietUntilMs = Assistant.quietUntil(facts.now, c)
+                        ?.let { it.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli() } ?: Long.MAX_VALUE
+                    prefs.edit().putLong(KEY_QUIET_UNTIL, quietUntilMs).apply()
+                }
+                Command.Sing -> {
+                    face.play(Act.JOY)
+                    chirp.sing()
+                }
+                is Command.RemindEvery ->
+                    inbox.add(c.text, c.everyMs, wall, Inbox.Kind.REMINDER, repeatMs = c.everyMs)
+                is Command.Note -> inbox.add(c.text, 0L, wall, Inbox.Kind.NOTE)?.let {
+                    // Shown at once; the spoken "noted" is announcement enough.
+                    shownNote = inbox.due(wall)
+                }
+                Command.Dismiss -> inbox.dismiss(wall)
+                is Command.TankDone -> tankDone(c.job, wall)
+                Command.Sleep -> voiceAsleep = true
+                Command.Wake -> voiceAsleep = false
+                Command.Thanks -> {
+                    petAtMs = now
+                    face.play(Act.LOVE)
+                }
+                Command.Wrong -> if (facts.answered) {
+                    val (question, said) = answered!!
+                    answered = null
+                    face.play(Act.HMM)
+                    thread(name = "node-wrong", isDaemon = true) {
+                        Log.d(TAG, "wrong: told the server " + if (Lookup.wrong(chatServer, question, said)) "ok" else "nothing")
+                    }
+                }
+                is Command.Greet -> face.play(
+                    when (c.kind) {
+                        Greeting.HOW_ARE_YOU, Greeting.FINE, Greeting.NICE, Greeting.BACK -> Act.JOY
+                        else -> Act.WINK
+                    },
+                )
+                Command.Address -> {
+                    tappedUrl = urlText()
+                    undimUntilMs = now + UNDIM_MS
+                }
+                is Command.Language -> lang = c.lang
+                else -> Unit
             }
-            is Command.Alarm -> {
-                val due = Assistant.dueAt(facts.now, command.hour, command.minute, command.exact)
-                inbox.add(Assistant.wakeUp(lang), Duration.between(facts.now, due).toMillis(), wall, Inbox.Kind.ALARM)
-            }
-            // Wall-clock, and in prefs, so it keeps counting through a screen off.
-            Command.StopwatchStart -> prefs.edit().putLong(KEY_STOPWATCH, wall).apply()
-            is Command.Volume -> adjustVolume(command.up)
-            Command.Sing -> {
-                face.play(Act.JOY)
-                chirp.sing()
-            }
-            is Command.RemindEvery ->
-                inbox.add(command.text, command.everyMs, wall, Inbox.Kind.REMINDER, repeatMs = command.everyMs)
-            is Command.Note -> inbox.add(command.text, 0L, wall, Inbox.Kind.NOTE)?.let {
-                // Shown at once; the spoken "noted" is announcement enough.
-                shownNote = inbox.due(wall)
-            }
-            Command.Dismiss -> inbox.dismiss(wall)
-            Command.Sleep -> voiceAsleep = true
-            Command.Wake -> voiceAsleep = false
-            Command.Thanks -> {
-                petAtMs = now
-                face.play(Act.LOVE)
-            }
-            is Command.Greet -> face.play(
-                when (command.kind) {
-                    Greeting.HOW_ARE_YOU, Greeting.FINE, Greeting.NICE, Greeting.BACK -> Act.JOY
-                    else -> Act.WINK
-                },
-            )
-            Command.Address -> {
-                tappedUrl = urlText()
-                undimUntilMs = now + UNDIM_MS
-            }
-            is Command.Language -> lang = command.lang
-            else -> Unit
+            Assistant.reply(c, lang, facts)
         }
         saveInbox()
-        Log.d(TAG, "voice: ${command.javaClass.simpleName} ($lang)")
+        Log.d(TAG, "voice: ${commands.joinToString { it.javaClass.simpleName }} ($lang)")
         // Only the sentences it could not place, so the keywords can be tuned
         // against what the recognizer really returns. What it understood -- a
         // note, a reminder -- is never written down.
         if (command == Command.Unknown) Log.d(TAG, "voice: no match for \"$text\"")
-        say(Assistant.reply(command, lang, facts), lang, speak = true)
+        // Not understood: say what was heard, and offer the nearest thing NODE does.
+        suggested = if (commands.size == 1 && command == Command.Unknown) Assistant.nearest(text, Assistant.suggestions(lang)) else null
+        suggestedAtMs = SystemClock.elapsedRealtime()
+        val words = if (commands.size == 1 && command == Command.Unknown) Assistant.didntCatch(text, suggested, lang) else replies.joinToString(" ")
+        say(words, lang, speak = true)
         voiceLang = lang
         prefs.edit().putString(KEY_VOICE_LANG, lang.name).apply()
         reevaluate()
+    }
+
+    /**
+     * A sentence the keywords missed, on the model's thread with the thinking
+     * face up. Rewritten into a command NODE knows, it comes back to [answer];
+     * a question is looked up -- the news for what is happening now, Wikipedia
+     * otherwise -- and answered from what was found; anything else said to
+     * NODE gets a short reply. A question that leans on the one before, "how
+     * old is he?", is first said again in full, for the search.
+     */
+    private fun think(text: String, model: Rephraser) {
+        thinking = true
+        reevaluate()
+        thread(name = "node-rephrase", isDaemon = true) {
+            val started = SystemClock.elapsedRealtime()
+            val leans = model.inConversation && Lookup.refersBack(text)
+            // "When was she born?" just after an answer is a question, whatever the model would make of it:
+            // it once made it the date. Skipping it saves seconds too.
+            val rewrite = if (leans && Lookup.isQuestion(text)) "ASK" else model.rephrase(text)
+            val command = rewrite != null && !Rephraser.asks(rewrite) && Assistant.parse(rewrite) != Command.Unknown
+            // A rewrite that is no command is taken as a question: the model sometimes rewords one. And one it
+            // calls small talk is looked up anyway if it is worded as a question: "who wrote harry potter".
+            val asks = !command && (rewrite != null || Lookup.isQuestion(text))
+            val rewritten = SystemClock.elapsedRealtime()
+            var search: String? = null
+            var notes: String? = null
+            val reply = when {
+                command -> null
+                // Not a command, not a question: small talk.
+                !asks -> model.chat(text)
+                else -> {
+                    // A question is searched as it was said: having the model repeat it would cost seconds.
+                    val q = (if (leans) model.standalone(text) else null) ?: text
+                    search = q
+                    // Only the search goes online: the answer is written here, on the phone.
+                    notes = Lookup.notesFor(q, chatServer + "search?q=")
+                    notes?.let { model.answer(text, it, leans) }
+                }
+            }
+            val outcome = when {
+                command -> "rewrite"
+                !asks -> if (reply != null) "chat" else "no reply"
+                reply != null -> "answer"
+                notes != null -> "notes without an answer"
+                else -> "nothing found"
+            }
+            val tookMs = SystemClock.elapsedRealtime() - started
+            // Logcat gets how long; what was said and made of it goes to the week-long asked.log.
+            Log.d(TAG, "model: $outcome in $tookMs ms (rewrite ${rewritten - started}, rest ${SystemClock.elapsedRealtime() - rewritten})")
+            val asked = if (search != null && search != text) "ASK \"$search\"" else "ASK"
+            val made = when {
+                command -> "\"$rewrite\""
+                !asks -> "CHAT -> " + (reply?.let { "\"$it\"" } ?: "nothing")
+                reply != null -> "$asked -> \"$reply\""
+                else -> "$asked -> $outcome"
+            }
+            getExternalFilesDir(null)?.let { AskedLog.add(it, LocalDateTime.now(), "\"$text\" -> $made (${tookMs / 100 / 10.0} s)") }
+            val question = search
+            mainExecutor.execute {
+                thinking = false
+                if (isDestroyed) return@execute
+                if (command) return@execute answer(rewrite!!, rephrased = true)
+                // Small talk the model had nothing for: "didn't catch that", as before.
+                if (!asks && reply == null) return@execute answer(text, rephrased = true)
+                if (reply != null) face.play(Act.NOD)
+                if (reply != null && question != null) {
+                    answered = question to reply
+                    answeredAtMs = SystemClock.elapsedRealtime()
+                }
+                say(reply ?: Assistant.NOT_FOUND, Lang.EN, speak = true)
+                reevaluate()
+            }
+        }
+    }
+
+    /** The news or the weather, fetched on a thread of its own with the thinking face up, then read out. */
+    /**
+     * "How is the tank?", with the model: one or two sentences written from [Tank.notes], with the thinking face
+     * up. Without an answer, the fixed one.
+     */
+    private fun tankStatus(question: String, model: Rephraser, facts: Assistant.Facts) {
+        val seen = listOfNotNull(
+            tankSeen,
+            prefs.getString(KEY_TANK_AI, null)?.let { "A small AI's description of a photo of the tank, which can be wrong, from ${it.take(16)}: ${it.drop(18)}" },
+            dayLines(2).takeIf { it.isNotEmpty() }?.let { "The rear camera's days, measured, not judged: " + it.joinToString("; ") + "." },
+            // The owner knows the tank: their word stands over the AI's.
+            prefs.getString(KEY_TANK_NOTE, null)?.let { "The owner's own note on the tank, from ${it.take(16)}, which is right: ${it.drop(18)}" },
+        ).joinToString(" ").ifBlank { null }
+        val notes = facts.tank?.notes(facts.nowMs, camera = seen, greener = tankGreener) ?: return say(Assistant.reply(Command.TankStatus, Lang.EN, facts), Lang.EN, speak = true)
+        thinking = true
+        reevaluate()
+        thread(name = "node-tank", isDaemon = true) {
+            val words = model.answer(question, notes)
+            mainExecutor.execute {
+                thinking = false
+                if (isDestroyed) return@execute
+                say(words ?: Assistant.reply(Command.TankStatus, Lang.EN, facts), Lang.EN, speak = true)
+                reevaluate()
+            }
+        }
+    }
+
+    /**
+     * A burst of movement that looks like the fish being fed: logged as a feeding unless one was just logged, and
+     * a word about overfeeding if they were already fed in the last few hours.
+     */
+    private fun onFeedingSeen() {
+        val wall = System.currentTimeMillis()
+        val t = tank ?: return
+        if (t.sameFeeding(wall)) return tankLog("feeding seen on video too")
+        val earlier = t.fedWithin(wall)
+        tankDone(Tank.Job.FEED, wall, how = "seen on video")
+        if (earlier != null) {
+            val at = java.time.Instant.ofEpochMilli(earlier).atZone(ZoneId.systemDefault()).toLocalTime()
+            inbox.add(String.format(TANK_FED_AGAIN, Assistant.clockEn(at.hour, at.minute)), 0L, wall, Inbox.Kind.NOTE)
+            saveInbox()
+            reevaluate()
+        }
+    }
+
+    /** An aquarium job done, said or ticked on the page: logged, and its reminder cleared if it is showing. */
+    private fun tankDone(job: Tank.Job, wall: Long, how: String = "done") {
+        tank = (tank ?: Tank.start(wall)).done(job, wall)
+        saveTank()
+        if (job == Tank.Job.WATER_CHANGE) {
+            water = water.changed(wall)
+            prefs.edit().putString(KEY_WATER, water.encode()).apply()
+        }
+        val showing = inbox.due(wall)?.text
+        if (showing == Assistant.tankDue(job, Lang.EN) || showing == Assistant.tankDue(job, Lang.NE)) {
+            inbox.dismiss(wall)
+            saveInbox()
+        }
+        tankLog(Tank.JOB_NAMES.getValue(job).lowercase() + " " + how)
+    }
+
+    private fun saveTank() {
+        prefs.edit().putString(KEY_TANK, tank?.encode()).apply()
+    }
+
+    /** A line in the week-long tank.log, off the main thread. */
+    private fun tankLog(line: String) {
+        val dir = getExternalFilesDir(null) ?: return
+        thread(name = "node-tank-log", isDaemon = true) { AskedLog.add(dir, LocalDateTime.now(), line, TANK_LOG) }
+    }
+
+    /** From the page: the tank's details and how often each job comes round. Sets the tank up if there was none. */
+    private fun onTankSetUp(form: Map<String, String>) {
+        tank = (tank ?: Tank.start(System.currentTimeMillis())).setUp(form)
+        saveTank()
+        Log.d(TAG, "tank: set up")
+    }
+
+    /** For the page, on a server thread: the tank, its jobs and the last week's log, as JSON; read from prefs. */
+    private fun tankJson(): String {
+        val t = Tank.decode(prefs.getString(KEY_TANK, null)) ?: return JSONObject().put("tank", JSONObject.NULL).toString()
+        val now = System.currentTimeMillis()
+        val jobs = JSONArray(
+            Tank.Job.entries.map { job ->
+                JSONObject().put("job", job.name).put("name", Tank.JOB_NAMES.getValue(job)).put("every", t.every(job))
+                    .put("last", t.lastMs[job] ?: JSONObject.NULL).put("due", t.dueMs(job))
+            },
+        )
+        val (risk, why) = t.risk(now, tankGreener)
+        val log = getExternalFilesDir(null)?.let { File(it, TANK_LOG) }?.takeIf { it.isFile }
+            ?.let { runCatching { it.readLines() }.getOrNull() }.orEmpty().takeLast(MAX_TANK_LINES)
+        return JSONObject().put(
+            "tank",
+            JSONObject().put("name", t.name).put("litres", t.litres).put("kind", t.kind).put("livestock", t.livestock)
+                .put("jobs", jobs).put("risk", risk.name.lowercase()).put("why", JSONArray(why))
+                .put("described", prefs.getString(KEY_TANK_AI, null) ?: JSONObject.NULL)
+                .put("watching", tankWatch != null)
+                .put("plants", t.plants)
+                .put("days", JSONArray(dayLines(7).reversed()))
+                .put("lightOn", light.usualOn()?.let { "%d:%02d".format(it / 60, it % 60) } ?: JSONObject.NULL)
+                .put("lightHours", light.usualMinutes()?.let { it / 60.0 } ?: JSONObject.NULL)
+                .put(
+                    "labels",
+                    JSONArray(
+                        getExternalFilesDir(TRAINING)?.let { File(it, LABELS) }?.takeIf { it.isFile }
+                            ?.let { runCatching { it.readLines() }.getOrNull() }.orEmpty().takeLast(MAX_LABEL_LINES)
+                            .mapNotNull { runCatching { JSONObject(it) }.getOrNull() },
+                    ),
+                ),
+        ).put("log", JSONArray(log)).toString()
+    }
+
+    private fun lookUp(command: Command, lang: Lang) {
+        thinking = true
+        reevaluate()
+        thread(name = "node-lookup", isDaemon = true) {
+            val found = when (command) {
+                is Command.News -> Lookup.headlines(command.topic)?.let { Assistant.headlines(it) }
+                is Command.Weather -> Weather.fetch()?.let { Weather.describe(it, command.tomorrow, lang) }
+                else -> null
+            }
+            Log.d(TAG, "voice: ${command.javaClass.simpleName} ${if (found != null) "found" else "not found"} ($lang)")
+            mainExecutor.execute {
+                thinking = false
+                if (isDestroyed) return@execute
+                // What a failed lookup says needs no facts.
+                val words = found ?: Assistant.reply(command, lang, Assistant.Facts(LocalDateTime.now(), null, false, false, null))
+                // Headlines are English whatever was asked in.
+                say(words, if (command is Command.News) Lang.EN else lang, speak = true)
+                reevaluate()
+            }
+        }
     }
 
     /**
@@ -1051,25 +1755,83 @@ class NodeActivity : Activity() {
         reevaluate()
     }
 
+    /**
+     * "Allow" or "deny", said while a permission request waits: answers the
+     * newest one, the one NODE last read out. Its hook passes the answer to Claude.
+     */
+    private fun answerClaude(allow: Boolean, lang: Lang) {
+        val (id, waiting) = asking.entries.last()
+        asking.remove(id)
+        waiting.complete(allow)
+        Log.d(TAG, "claude: ${if (allow) "allowed" else "denied"} by voice")
+        face.play(if (allow) Act.JOY else Act.HMM)
+        say(Assistant.claudeAnswered(allow, lang), lang, speak = true)
+        reevaluate()
+    }
+
+    /**
+     * On a connection thread: shows a permission request like any other, then
+     * holds the hook for up to [ASK_WAIT_MS] for "allow" or "deny" -- longer
+     * while you are answering ([answeringUntilMs]). Null when no answer came,
+     * so Claude asks on the PC as it always did. Claude shows nothing on the
+     * PC while the hook waits, so the wait is kept short.
+     */
+    private fun askClaude(http: HttpServer, fields: Map<String, String>): String? {
+        val id = fields[ClaudeSessions.SESSION_ID] ?: return null
+        val startMs = SystemClock.elapsedRealtime()
+        val answer = CompletableFuture<Boolean?>()
+        mainExecutor.execute {
+            if (server !== http) {
+                answer.complete(null)
+            } else {
+                // A newer request from the same session replaces the older one, which goes to the PC.
+                asking.put(id, answer)?.complete(null)
+                onClaude(fields)
+            }
+        }
+        var allow: Boolean? = null
+        while (true) {
+            val leftMs = maxOf(startMs + ASK_WAIT_MS, answeringUntilMs) - SystemClock.elapsedRealtime()
+            if (leftMs <= 0) break
+            allow = try {
+                answer.get(leftMs, TimeUnit.MILLISECONDS)
+            } catch (e: TimeoutException) {
+                continue // a tap may have bought more time
+            } catch (e: Exception) {
+                null // the activity stopped
+            }
+            break
+        }
+        mainExecutor.execute { asking.remove(id, answer) }
+        return allow?.let { Approval.decision(it) }
+    }
+
     /** On the main thread. Only a handful of fields of the hook's JSON ever arrive here. */
     private fun onClaude(fields: Map<String, String>) {
         val now = SystemClock.elapsedRealtime()
+        // Claude has moved on -- answered at the PC, or stopped -- so a spoken answer must not reach a stale request.
+        if (fields[ClaudeSessions.EVENT] in MOVED_ON) fields[ClaudeSessions.SESSION_ID]?.let { asking.remove(it)?.complete(null) }
         val entered = sessions.onEvent(fields, now)
         Log.d(TAG, "claude ${fields[ClaudeSessions.EVENT]} -> ${entered ?: "no change"}")
-        if (!dark) {
-            if (fields[ClaudeSessions.EVENT] == "PostToolUseFailure") winced(fields, now)
-            when (entered) {
-                ClaudeSessions.State.NEEDS_YOU -> {
-                    chirp.attention()
-                    chat(Moment.NEEDS_YOU)
-                }
-                ClaudeSessions.State.DONE -> {
-                    chirp.done()
-                    face.play(Act.JOY)
-                    chat(Moment.DONE)
-                }
-                else -> Unit
+        // Dark room or not: work happens at night, and Claude finishing or waiting is worth a sound.
+        if (fields[ClaudeSessions.EVENT] == "PostToolUseFailure") winced(fields, now)
+        when (entered) {
+            ClaudeSessions.State.NEEDS_YOU -> {
+                if (!quiet) chirp.attention()
+                // A permission request says what it is for: "Claude wants to delete the build folder."
+                val asks = if (fields[ClaudeSessions.EVENT] != "PermissionRequest") null else Approval.describe(
+                    fields[ClaudeSessions.TOOL_NAME],
+                    fields[ClaudeSessions.TOOL_INPUT],
+                    fields[ClaudeSessions.CWD]?.let { ClaudeSessions.projectOf(it) }.orEmpty(),
+                )
+                chat(Moment.NEEDS_YOU, asks)
             }
+            ClaudeSessions.State.DONE -> {
+                if (!quiet) chirp.done()
+                face.play(Act.JOY)
+                chat(Moment.DONE)
+            }
+            else -> Unit
         }
         reevaluate()
     }
@@ -1161,6 +1923,62 @@ class NodeActivity : Activity() {
         face.showHands(points, aspect)
     }
 
+    /** From the page: the camera activities NODE may notice, by name. Kept across restarts. */
+    private fun onWatch(watch: String) {
+        activities.watched = Activities.decode(watch)
+        prefs.edit().putString(KEY_WATCH, Activities.encode(activities.watched)).apply()
+        Log.d(TAG, "activity: watching ${activities.watched.ifEmpty { null } ?: "nothing"}")
+        watchObjects()
+    }
+
+    /** The object detector runs, on a frame a second, only while the camera does and some activity is allowed. */
+    private fun watchObjects() {
+        val want = presence != null && activities.watched.isNotEmpty()
+        if (want == (objects != null)) return
+        if (want) {
+            objects = runCatching { ObjectWatcher(this, ::onSeen) }.onFailure { Log.e(TAG, "objects: ${it.message}") }.getOrNull()
+        } else {
+            presence?.objects = null
+            objects?.close()
+            objects = null
+        }
+        presence?.objects = objects
+    }
+
+    /** What a frame held: an allowed activity that has just happened gets a reaction and a line in the log. */
+    private fun onSeen(found: List<Activities.Seen>) {
+        if (objects == null) return
+        val now = SystemClock.elapsedRealtime()
+        // Only while you are there: a phone left lying in view is nobody on it. A cup at your mouth can hide your face.
+        if (now - faceAtMs > ACTIVITY_PRESENT_MS) return
+        val (activity, count) = activities.see(found, now, LocalDate.now()) ?: return
+        Log.d(TAG, "activity: ${activity.name}, $count today")
+        if (!dark) {
+            face.play(
+                when (activity) {
+                    Doing.DRINK -> Act.JOY
+                    Doing.PHONE -> Act.WINK
+                    Doing.READING -> Act.LOVE
+                },
+            )
+            chirp.done()
+        }
+        val line = "${activity.title} ($count today)"
+        getExternalFilesDir(null)?.let { dir ->
+            thread(name = "node-activity", isDaemon = true) { AskedLog.add(dir, LocalDateTime.now(), line, ACTIVITY_LOG) }
+        }
+    }
+
+    /** For the page, on a server thread: the activities allowed, and today's lines of the log. */
+    private fun activityJson(): String {
+        val today = LocalDate.now().toString()
+        val log = getExternalFilesDir(null)?.let { File(it, ACTIVITY_LOG) }?.takeIf { it.isFile }
+            ?.let { runCatching { it.readLines() }.getOrNull() }.orEmpty()
+            .filter { it.startsWith(today) }.takeLast(MAX_ACTIVITY_LINES)
+        val watched = Activities.decode(prefs.getString(KEY_WATCH, null)).map { it.name }
+        return JSONObject().put("watch", JSONArray(watched)).put("log", JSONArray(log)).toString()
+    }
+
     /** An up or down swipe: the corner readouts shown, or hidden for a bare face. */
     private fun toggleDetails() {
         detailsShown = !detailsShown
@@ -1169,6 +1987,22 @@ class NodeActivity : Activity() {
     }
 
     /** From the PC, every few seconds: shown by the next heartbeat. */
+    private fun onServerTemp(celsius: Int) {
+        serverTemp = celsius
+        serverTempAtMs = SystemClock.elapsedRealtime()
+        // Once per hot spell, as a note; at 95 the server's node-temp.sh stops its AI, and the sparkle breaks.
+        // Cooled well below, the note takes itself back: a long run cycles hot and cool, and each spell's note
+        // would otherwise wait for a tap, one behind another.
+        if (celsius >= SERVER_HOT_C && !serverHotWarned) {
+            serverHotWarned = true
+            onNote("$SERVER_HOT_NOTE, $celsius degrees.", 0)
+        } else if (celsius < SERVER_HOT_C - 10) {
+            serverHotWarned = false
+            if (inbox.withdraw(SERVER_HOT_NOTE)) saveInbox()
+        }
+        reevaluate()
+    }
+
     private fun onPc(stats: PcStats) {
         pc = stats
         pcAtMs = SystemClock.elapsedRealtime()
@@ -1263,9 +2097,11 @@ class NodeActivity : Activity() {
 
     private fun startPresence() {
         if (presence != null) return
-        val p = Presence(this, displayDegrees(), ::onFace, ::reevaluate, ::restartPresence, camView)
+        presenceDegrees = displayDegrees()
+        val p = Presence(this, presenceDegrees, ::onFace, ::reevaluate, ::restartPresence, camView)
         p.hands = hands
         presence = p
+        watchObjects()
         try {
             p.start()
         } catch (e: Exception) {
@@ -1276,6 +2112,31 @@ class NodeActivity : Activity() {
     private fun stopPresence() {
         presence?.stop()
         presence = null
+        watchObjects()
+    }
+
+    /** The display rotation [presence] was started with, to turn its frames upright. */
+    private var presenceDegrees = 0
+
+    /**
+     * Turned end over end, from one landscape side to the other, the screen
+     * follows without restarting anything -- so the camera must be told
+     * which way is now up, or the eyes would look away from you.
+     */
+    private val rotationWatch = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            if (presence == null || displayDegrees() == presenceDegrees) return
+            // The tank's pictures and clips are turned upright at the start of a watch: start again.
+            if (tankWatch != null) {
+                stopTankWatch()
+                startTankWatch()
+            }
+            Log.d(TAG, "rotated to ${displayDegrees()} degrees: camera restarted")
+            stopPresence()
+            startPresence()
+        }
     }
 
     /**
@@ -1327,6 +2188,9 @@ class NodeActivity : Activity() {
     }
 
     /** Independent of the camera: a busy port must not blind the face. */
+    /** DJSERVER's chat (server/aquarium-chat), for its web search and "that's wrong", asked with this phone's own LAN key. */
+    private val chatServer get() = "${Rephraser.SERVER.substringBeforeLast(':')}:8090/$urlKey/api/"
+
     private fun startServer() {
         if (server != null) return
         // Requests arrive on the server's threads. Each is handed to the main
@@ -1336,18 +2200,41 @@ class NodeActivity : Activity() {
             urlKey,
             page,
             onClaude = { fields -> mainExecutor.execute { if (server === http) onClaude(fields) } },
+            onClaudeAsk = { fields -> askClaude(http, fields) },
             onNote = { text, minutes -> mainExecutor.execute { if (server === http) onNote(text, minutes) } },
             onFace = { play -> mainExecutor.execute { if (server === http) onFacePlay(play) } },
             onSay = { text -> mainExecutor.execute { if (server === http) onSay(text) } },
             onUsage = { u -> mainExecutor.execute { if (server === http) onUsage(u) } },
             onTask = { title, desc -> mainExecutor.execute { if (server === http) onTask(title, desc) } },
             onPc = { stats -> mainExecutor.execute { if (server === http) onPc(stats) } },
+            onServerTemp = { c -> mainExecutor.execute { if (server === http) onServerTemp(c) } },
             cam = camView,
             webcamPage = webcamPage,
+            aquariumPage = aquariumPage,
             recorder = recorder,
             video = webcamVideo,
             audio = webcamAudio,
             onMode = { to -> mainExecutor.execute { if (server === http) onMode(to) } },
+            activity = ::activityJson,
+            onWatch = { watch -> mainExecutor.execute { if (server === http) onWatch(watch) } },
+            tank = ::tankJson,
+            // For the search test set (server/search-eval): what a spoken question would be answered from.
+            lookup = { q -> JSONObject().put("notes", Lookup.notesFor(q, chatServer + "search?q=") ?: JSONObject.NULL).toString() },
+            onTank = { form -> mainExecutor.execute { if (server === http) onTankSetUp(form) } },
+            onTankDone = { job ->
+                mainExecutor.execute {
+                    if (server !== http) return@execute
+                    val done = Tank.Job.entries.firstOrNull { it.name == job } ?: return@execute
+                    tankDone(done, System.currentTimeMillis())
+                    face.play(Act.JOY)
+                    reevaluate()
+                }
+            },
+            tankPhoto = ::tankPhoto,
+            onTankDescribe = { mainExecutor.execute { if (server === http) onTankCapture() } },
+            onTankLabel = { text -> mainExecutor.execute { if (server === http) onTankLabel(text) } },
+            dataList = ::dataList,
+            dataFile = ::dataFile,
         )
         server = http
         try {
@@ -1548,8 +2435,74 @@ class NodeActivity : Activity() {
         const val KEY_TASKS = "tasks"
         const val KEY_DETAILS = "details_shown"
         const val KEY_VOICE_LANG = "voice_lang"
+        const val KEY_QUIET_UNTIL = "quiet_until"
+
+        /** How long a "yes" still answers "did you mean ...?". */
+        const val SUGGEST_WITHIN_MS = 30_000L
         const val KEY_USAGE = "session_usage"
         const val KEY_STOPWATCH = "stopwatch_started"
+        const val KEY_WATCH = "watch"
+
+        /** The camera activities noticed, a week of them, beside asked.log; the page shows today's. */
+        const val ACTIVITY_LOG = "activity.log"
+        const val MAX_ACTIVITY_LINES = 50
+        const val KEY_TANK = "tank"
+        /** The aquarium's week: jobs done, reminders, and later what the camera made of it. */
+        const val TANK_LOG = "tank.log"
+        const val MAX_TANK_LINES = 30
+        /** Each look's brightness, green and movement, a week of them, for [TankLook] to compare against. */
+        const val TANK_STATS = "tank-stats.log"
+        /**
+         * Training data, under the app's files: a folder a day of a picture a minute while the tank is lit, with
+         * `minutes.csv` beside them, and `labels.jsonl` -- the model's descriptions and yours -- at the top.
+         */
+        const val TRAINING = "training"
+        const val TRAINING_DAYS = 60L
+        const val LABELS = "labels.jsonl"
+        const val MAX_LABEL = 500
+        const val MAX_LABEL_LINES = 8
+        val DAY_NAME: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyyMMdd")
+        val DAY_DIR = Regex("""\d{8}""")
+        val PHOTO_NAME: DateTimeFormatter = DateTimeFormatter.ofPattern("HHmmss")
+        /** The tank's video while it is lit: picture only, three days or so, oldest clips first to go. */
+        const val TANK_VIDEO = "tank-video"
+        const val TANK_FIRST_MS = 60_000L
+        /** How often a quick look checks for the tank's light while the rear camera is not watching. */
+        const val TANK_EVERY_MS = 10 * 60_000L
+        /** Minutes of watching between comparisons with the week: what a quick look used to be. */
+        const val COMPARE_EVERY = 10
+        /** Minutes in a row with the light off before the rear camera stops watching. */
+        const val DARK_MINUTES = 3
+        const val STILL_LOOKS = 2
+        const val TANK_STILL_NOTE = "The fish look unusually still. Check on them?"
+        /** `2026-11-26 10:42:05  ` before each log line's own words. */
+        const val STAMP_CHARS = 21
+        /** The model's latest description of the tank, `2026-11-26 12:10  words`, and the day it was last asked. */
+        const val KEY_TANK_AI = "tank_ai"
+        const val KEY_TANK_AI_DAY = "tank_ai_day"
+        val AI_STAMP: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+        /** The tank light's last two weeks, whether it was last seen on, and the days its alerts were raised. */
+        const val KEY_LIGHT = "tank_light"
+        const val KEY_LIGHT_STATE = "tank_light_state"
+        const val KEY_LIGHT_LATE = "tank_light_late"
+        const val KEY_LIGHT_LONG = "tank_light_long"
+        const val KEY_WATER = "tank_water"
+        const val KEY_WATER_RAISED = "tank_water_raised"
+        const val TANK_WATER_FASTER = "The water is greening or clouding faster than usual. A water change soon?"
+        const val CSV_HEADER = "photo,brightness,green,motion,clarity,plants,moving_at_once"
+        /** A row a day, under the training folder: see [TankDay]. */
+        const val DAYS = "days.csv"
+        const val TANK_FED_AGAIN = "The fish look fed again: they were fed at %s. Go easy, leftover food fouls the water."
+        const val TANK_LIGHT_LATE = "The tank light hasn't come on today. Timer or bulb?"
+        const val TANK_LIGHT_LONG = "The tank light has been on much longer than usual. Is its timer stuck?"
+        /** Your latest word on the tank from the page's TRAINING section, `2026-11-26 17:20  words`. */
+        const val KEY_TANK_NOTE = "tank_note"
+
+        /** An activity counts while your face was seen this recently: a cup at your mouth can hide it. */
+        const val ACTIVITY_PRESENT_MS = 10_000L
+
+        /** Open tasks named in the morning greeting; the rest are counted. */
+        const val BRIEF_TASKS = 3
 
         /** How long a spoken answer stays under the eyes. */
         const val REPLY_MS = 8_000L
@@ -1563,6 +2516,18 @@ class NodeActivity : Activity() {
         /** At most one sad face this often: a run of failures is one wince, not a sulk. */
         const val WINCE_GAP_MS = 30_000L
 
+        /**
+         * How long a permission request waits for "allow" or "deny". Claude's own
+         * prompt does not show on the PC meanwhile, so this is short; the hook's curl gives up at 60 s.
+         */
+        const val ASK_WAIT_MS = 15_000L
+
+        /** A tap while a request waits keeps it open this long from then, to hear the answer out. */
+        const val ANSWER_GRACE_MS = 15_000L
+
+        /** Hook events after which a waiting permission request is no longer the question. */
+        val MOVED_ON = setOf("UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop", "SessionEnd")
+
         /** Let the chirp finish before reading a due note aloud. */
         const val SPEAK_AFTER_CHIRP_MS = 450L
 
@@ -1570,10 +2535,10 @@ class NodeActivity : Activity() {
         const val ALARM_REPEAT_MS = 10_000L
 
         /**
-         * Listen hands-free while you are at the desk, with or without "Hey Buddy".
+         * Listen hands-free while you are at the desk: "hi Pookie", or a command while you face it.
          * Off: NODE listens only after a tap or a wave, for one sentence.
          */
-        const val WAKE = false
+        const val WAKE = true
 
         /**
          * Seen this recently counts as at the desk, for listening. The camera only
@@ -1627,6 +2592,8 @@ class NodeActivity : Activity() {
 
         /** No hand seen for this long and hand tracking turns itself off. */
         const val HANDS_IDLE_MS = 60_000L
+        /** How often the model's server is tried while it is away; when it answers, it is left alone. */
+        const val MODEL_RETRY_MS = 60_000L
 
         /** How long turning hand tracking on says so under the eyes. */
         const val MODE_CAPTION_MS = 1_500L
@@ -1643,6 +2610,9 @@ class NodeActivity : Activity() {
 
         const val NEVER = -1_000_000_000L
 
+        /** "That's wrong" is about an answer given at most this long ago. */
+        const val WRONG_WITHIN_MS = 10 * 60_000L
+
         /** Away a while: dim. On an IPS panel the backlight is the whole power cost. */
         const val DOZE_BRIGHTNESS = 0.05f
 
@@ -1654,6 +2624,13 @@ class NodeActivity : Activity() {
 
         /** The PC sends its load every 5 seconds: three missed and the readout goes. */
         const val PC_FRESH_MS = 15_000L
+
+        /** A server temperature older than this is gone from the face: the cron job or the server has stopped. */
+        const val SERVER_TEMP_FRESH_MS = 60_000L
+
+        /** The server's CPU (an i7-5500U, critical at 105) this hot: warn. node-temp.sh stops its AI at 95. */
+        const val SERVER_HOT_C = 85
+        const val SERVER_HOT_NOTE = "The server is hot"
 
         /** Camera view frames a slow viewer may fall behind by before frames are dropped for it. */
         const val CAM_VIEW_QUEUE = 2

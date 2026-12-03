@@ -5,6 +5,7 @@ import dev.node01.afterlife.ClaudeSessions.State
 import dev.node01.afterlife.ClaudeSessions.Summary
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -100,6 +101,19 @@ class AssistantTest {
     }
 
     @Test
+    fun thatsWrong() {
+        for (said in listOf("that's wrong", "That is wrong!", "no, that's not right", "you got that wrong", "incorrect", "गलत भयो")) {
+            assertEquals(said, Command.Wrong, parse(said))
+        }
+        // A question about something wrong is a question, and "right" alone is no complaint.
+        assertNotEquals(Command.Wrong, parse("what is wrong with my shrimp"))
+        assertNotEquals(Command.Wrong, parse("turn right"))
+        val now = LocalDateTime.of(2026, 12, 3, 9, 0)
+        assertEquals("Sorry about that. I've noted it.", Assistant.reply(Command.Wrong, Lang.EN, facts(now).copy(answered = true)))
+        assertEquals("I haven't answered anything just now.", Assistant.reply(Command.Wrong, Lang.EN, facts(now)))
+    }
+
+    @Test
     fun answersAHearingCheck() {
         for (said in listOf("test", "testing", "can you hear me", "सुन्छौ")) {
             assertEquals(said, Command.Hello, parse(said))
@@ -178,6 +192,23 @@ class AssistantTest {
         // Its name on its own is a hello, in the language it was said in.
         assertEquals("hello", Assistant.handsFree("hey buddy", facing = false))
         assertEquals(Command.Greet(Greeting.HELLO), parse(Assistant.handsFree("हे बडी", facing = false)!!))
+        // "Pookie" anywhere in the sentence, not facing it.
+        assertEquals("hello", Assistant.handsFree("hi pookiee", facing = false))
+        assertEquals(
+            "when is barcelona next match pookie",
+            Assistant.handsFree("when is barcelona next match pookie", facing = false),
+        )
+        assertNull(Assistant.handsFree("my bookie called", facing = false))
+        // As Vosk hears it, which has no "Pookie".
+        assertEquals("hello", Assistant.handsFree("hey booking", facing = false))
+        assertEquals("what time is it", Assistant.handsFree("hi poking what time is it", facing = false))
+        assertEquals("what time is it", Assistant.handsFree("pooky what time is it", facing = false))
+        assertEquals(
+            "when his barcelona next match pokey",
+            Assistant.handsFree("when his barcelona next match pokey", facing = false),
+        )
+        assertNull(Assistant.handsFree("booking a flight for friday", facing = false))
+        assertNull(Assistant.handsFree("stop poking me", facing = false))
     }
 
     @Test
@@ -308,6 +339,16 @@ class AssistantTest {
         assertEquals(Command.StopwatchRead, parse("how long"))
         assertEquals(Command.Volume(true), parse("louder"))
         assertEquals(Command.Volume(false), parse("quieter"))
+        assertEquals(Command.Volume(false), parse("quiet down"))
+        assertEquals(Command.Quiet(true), parse("quiet"))
+        assertEquals(Command.Quiet(true), parse("be quiet"))
+        assertEquals(Command.Quiet(true), parse("silent mode"))
+        assertEquals(Command.Quiet(true), parse("mute"))
+        assertEquals(Command.Quiet(true), parse("quite"))
+        assertEquals(Command.Quiet(true), parse("be quite"))
+        assertNotEquals(Command.Quiet(true), parse("it's quite late"))
+        assertEquals(Command.Quiet(false), parse("unmute"))
+        assertEquals(Command.Quiet(false), parse("you can talk now"))
         assertEquals(Command.Sing, parse("sing me a song"))
 
         assertEquals("No stopwatch is running.", Assistant.reply(Command.StopwatchRead, Lang.EN, f))
@@ -498,12 +539,12 @@ class AssistantTest {
             "Alarm set for 7:00 PM. Tap me to turn it off.",
             Assistant.reply(Command.Alarm(7, 0, false), Lang.EN, f),
         )
-        // Say "am" for the morning, and it is tomorrow's.
+        // Say "am" for the morning, and it is tomorrow's -- and says so.
         assertEquals(
-            "Alarm set for 7:00 AM. Tap me to turn it off.",
+            "Alarm set for tomorrow at 7:00 AM. Tap me to turn it off.",
             Assistant.reply(Command.Alarm(7, 0, true), Lang.EN, f),
         )
-        assertTrue(Assistant.reply(Command.Alarm(7, 0, true), Lang.NE, f).startsWith("बिहान ७:०० बजे"))
+        assertTrue(Assistant.reply(Command.Alarm(7, 0, true), Lang.NE, f).startsWith("भोलि बिहान ७:०० बजे"))
         assertEquals("Wake up!", Assistant.wakeUp(Lang.EN))
     }
 
@@ -606,6 +647,260 @@ class AssistantTest {
         assertEquals(null, Assistant.duration("a timer please"))
     }
 
+    @Test
+    fun newsAndWeatherAreLookedUp() {
+        assertEquals(Command.News(null), Assistant.parse("what's the news"))
+        assertEquals(Command.News(null), Assistant.parse("read me the headlines"))
+        assertEquals(Command.News("cricket"), Assistant.parse("any news about cricket?"))
+        assertEquals(Command.ClaudeStatus, Assistant.parse("any news from claude"))
+        assertEquals(Command.Weather(tomorrow = true), Assistant.parse("will it rain tomorrow"))
+        assertEquals(Command.Weather(tomorrow = false), Assistant.parse("what's the weather today"))
+        assertEquals(Command.Weather(tomorrow = false), Assistant.parse("do I need an umbrella"))
+        assertEquals(Command.Weather(tomorrow = true), Assistant.parse("भोलि मौसम कस्तो छ"))
+        assertEquals("not the weather", Command.Unknown, Assistant.parse("my coffee is cold"))
+        assertEquals("rain inside a word", Command.Unknown, Assistant.parse("I missed the train"))
+        assertEquals(Command.Convert(68.0, Measure.F), Assistant.parse("20 celsius in fahrenheit"))
+        assertEquals(
+            "Here's the news. Nepal win the series. Is it over? Rain due.",
+            Assistant.headlines(listOf("Nepal win the series", "Is it over?", "Rain due", "A fourth")),
+        )
+    }
+
+    @Test
+    fun twoRequestsInOneSentence() {
+        assertEquals(
+            listOf("Set a timer for 10 minutes", "remind me at 5 pm to call mum"),
+            Assistant.split("Set a timer for 10 minutes and remind me at 5 pm to call mum"),
+        )
+        assertEquals(listOf("what time is it", "what's the date?"), Assistant.split("what time is it, and what's the date?"))
+        assertEquals(listOf("take a note buy milk", "tell me the time"), Assistant.split("take a note buy milk and then tell me the time"))
+        // One request with "and" inside it stays whole.
+        assertNull(Assistant.split("remind me to call dad and wish him good night"))
+        assertNull(Assistant.split("remind me in an hour to call dad and tell him good night"))
+        assertNull(Assistant.split("take a note buy eggs and milk"))
+        assertNull(Assistant.split("what time is it"))
+        assertNull("the news is looked up, one at a time", Assistant.split("what time is it and what's the news"))
+    }
+
+    @Test
+    fun aquariumJobsSaidDone() {
+        assertEquals(Command.TankDone(Tank.Job.FEED), parse("I fed the fish"))
+        assertEquals(Command.TankDone(Tank.Job.FEED), parse("just fed them"))
+        assertEquals(Command.TankDone(Tank.Job.WATER_CHANGE), parse("water change done"))
+        assertEquals(Command.TankDone(Tank.Job.WATER_CHANGE), parse("I changed the water"))
+        assertEquals(Command.TankDone(Tank.Job.FILTER), parse("cleaned the filter"))
+        assertEquals(Command.TankDone(Tank.Job.TRIM), parse("I trimmed the plants"))
+        assertEquals(Command.TankDone(Tank.Job.FERTILIZE), parse("added fertilizer"))
+        assertEquals(Command.TankDone(Tank.Job.FEED), parse("माछालाई खाना दिएँ"))
+    }
+
+    @Test
+    fun aquariumQuestions() {
+        assertEquals(Command.TankLast(Tank.Job.WATER_CHANGE), parse("when did I last change the water"))
+        assertEquals("asks, does not log", Command.TankLast(Tank.Job.FEED), parse("did I feed the fish today"))
+        assertEquals(Command.TankLast(Tank.Job.FEED), parse("how long since I fed the fish"))
+        assertEquals(Command.TankStatus, parse("how is the tank"))
+        assertEquals(Command.TankStatus, parse("are the fish ok"))
+        assertEquals("a question, not a feeding", Command.TankStatus, parse("should I feed the fish"))
+        assertEquals("the tank's, not the weather's", Command.TankStatus, parse("what's the tank temperature"))
+        assertEquals(Command.TankStatus, parse("माछा कस्तो छ"))
+    }
+
+    @Test
+    fun notTheAquarium() {
+        assertEquals(Command.Unknown, parse("I cleaned my room"))
+        assertEquals(Command.Unknown, parse("I'm fed up"))
+        assertTrue(parse("remind me in 10 minutes to feed the fish") is Command.Remind)
+        assertTrue(parse("set a timer for 5 minutes") is Command.Timer)
+        assertEquals(Command.StopwatchRead, parse("how long"))
+    }
+
+    @Test
+    fun aquariumReplies() {
+        val now = LocalDateTime.of(2026, 11, 26, 18, 0)
+        val f = facts(now)
+        val ms = f.nowMs
+        val fed = Tank.start(ms - 10 * Tank.DAY_MS).done(Tank.Job.FEED, ms - 2 * 3_600_000L)
+        assertEquals("Noted: fish fed.", Assistant.reply(Command.TankDone(Tank.Job.FEED), Lang.EN, f))
+        assertTrue(
+            Assistant.reply(Command.TankDone(Tank.Job.FEED), Lang.EN, f.copy(tank = fed)).startsWith("Noted, but they were already fed at 4:00 PM"),
+        )
+        assertEquals(
+            "Noted: changed the water. Next in 7 days.",
+            Assistant.reply(Command.TankDone(Tank.Job.WATER_CHANGE), Lang.EN, f.copy(tank = fed)),
+        )
+        assertEquals("You last fed the fish 2 hours ago.", Assistant.reply(Command.TankLast(Tank.Job.FEED), Lang.EN, f.copy(tank = fed)))
+        assertTrue(Assistant.reply(Command.TankLast(Tank.Job.FILTER), Lang.EN, f.copy(tank = fed)).startsWith("I have no record"))
+        assertTrue(Assistant.reply(Command.TankStatus, Lang.EN, f.copy(tank = fed)).contains("Time for a water change."))
+    }
+
     private fun facts(now: LocalDateTime) =
         Assistant.Facts(now = now, claude = null, timerRunning = false, noteDue = false, address = null)
+
+    @Test
+    fun allowOrDenyTakesOnlyAWholeSentenceAnswer() {
+        for (yes in listOf("Allow", "yes", "Yes, allow it.", "go ahead", "approve", "हो")) assertEquals(yes, true, Assistant.allowOrDeny(yes))
+        for (no in listOf("Deny", "no", "No, don't.", "don't do it", "होइन", "नगर")) assertEquals(no, false, Assistant.allowOrDeny(no))
+        // Never a yes from inside a longer sentence, and "okay" stays a dismissal.
+        for (other in listOf("yes I think the weather is nice", "allow me to set a timer", "okay", "what is Claude doing", ""))
+            assertNull(other, Assistant.allowOrDeny(other))
+    }
+
+    // 2026-12-03 is a Thursday.
+    private val thursday10am = LocalDateTime.of(2026, 12, 3, 10, 0)
+
+    @Test
+    fun remindersOnANamedDay() {
+        val fri = java.time.DayOfWeek.FRIDAY
+        assertEquals(Command.RemindAt(9, 0, false, "call mom", tomorrow = true), parse("remind me tomorrow at 9 to call mom"))
+        assertEquals(Command.RemindAt(5, 0, false, "pay rent", weekday = fri), parse("remind me on Friday at 5 to pay rent"))
+        assertEquals(Command.RemindAt(19, 0, true, "call dad", tomorrow = true), parse("remind me tomorrow evening at 7 to call dad"))
+        assertEquals("a day and no hour is 9 am", Command.RemindAt(9, 0, true, "call mom", tomorrow = true),
+            parse("remind me tomorrow to call mom"))
+        assertEquals(Command.RemindAt(5, 0, false, "पानी पिउन", tomorrow = true), parse("भोलि ५ बजे पानी पिउन सम्झाउनु"))
+        assertEquals(Command.Alarm(6, 0, false, tomorrow = true), parse("wake me tomorrow at 6"))
+    }
+
+    @Test
+    fun aNamedDaySettlesTheHourByDaylight() {
+        val now = thursday10am
+        fun at(d: Int, h: Int) = LocalDateTime.of(2026, 12, d, h, 0)
+        assertEquals(at(4, 9), Assistant.dueAt(now, 9, 0, false, tomorrow = true))
+        assertEquals(at(4, 17), Assistant.dueAt(now, 5, 0, false, tomorrow = true))
+        assertEquals(at(4, 12), Assistant.dueAt(now, 12, 0, false, tomorrow = true))
+        assertEquals(at(4, 17), Assistant.dueAt(now, 5, 0, false, weekday = java.time.DayOfWeek.FRIDAY))
+        assertEquals("today, still ahead", at(3, 17), Assistant.dueAt(now, 5, 0, false, weekday = java.time.DayOfWeek.THURSDAY))
+        assertEquals("today, gone: next week", at(10, 9), Assistant.dueAt(now, 9, 0, false, weekday = java.time.DayOfWeek.THURSDAY))
+        assertEquals("just past midnight, tomorrow is today", at(3, 9),
+            Assistant.dueAt(LocalDateTime.of(2026, 12, 3, 1, 0), 9, 0, false, tomorrow = true))
+        assertEquals("an alarm is for the morning", at(4, 6), Assistant.dueAt(now, Command.Alarm(6, 0, false, tomorrow = true)))
+        assertEquals("no day: as before", at(3, 17), Assistant.dueAt(now, 5, 0, false))
+    }
+
+    @Test
+    fun repliesSayTheDay() {
+        val f = facts(thursday10am)
+        assertEquals("OK. Tomorrow at 9:00 AM, I'll remind you: call mom.",
+            Assistant.reply(Command.RemindAt(9, 0, false, "call mom", tomorrow = true), Lang.EN, f))
+        assertEquals("OK. On Monday at 5:00 PM, I'll remind you: pay rent.",
+            Assistant.reply(Command.RemindAt(5, 0, false, "pay rent", weekday = java.time.DayOfWeek.MONDAY), Lang.EN, f))
+        assertEquals("OK. At 5:30 PM, I'll remind you: call mom.",
+            Assistant.reply(Command.RemindAt(5, 30, false, "call mom"), Lang.EN, f))
+        assertTrue(Assistant.reply(Command.Alarm(7, 0, true, tomorrow = true), Lang.EN, f).startsWith("Alarm set for tomorrow at 7:00 AM."))
+    }
+
+    @Test
+    fun listsAndCancelsOneReminder() {
+        assertEquals(Command.ListReminders, parse("What reminders do I have?"))
+        assertEquals(Command.ListReminders, parse("do I have any reminders"))
+        assertEquals(Command.CancelReminder("stretch"), parse("cancel the stretch reminder"))
+        assertEquals(Command.CancelReminder("call mom"), parse("cancel the reminder to call mom"))
+        assertEquals(Command.CancelReminder("stretch"), parse("stop reminding me to stretch"))
+        assertEquals(Command.CancelReminder("", alarm = true), parse("cancel the alarm"))
+        assertEquals("no words left: everything, as before", Command.CancelTimer, parse("cancel the reminder"))
+        assertEquals(Command.CancelTimer, parse("cancel the timer"))
+
+        val now = thursday10am
+        val nowMs = now.atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+        val inbox = Inbox()
+        inbox.add("call mom", 7 * 3_600_000L, nowMs, Inbox.Kind.REMINDER)
+        inbox.add("stretch", 45 * 60_000L, nowMs, Inbox.Kind.REMINDER, repeatMs = 45 * 60_000L)
+        inbox.add("Wake up!", 21 * 3_600_000L, nowMs, Inbox.Kind.ALARM)
+        inbox.add("Time's up!", 5 * 60_000L, nowMs, Inbox.Kind.TIMER)
+        val f = facts(now).copy(upcoming = inbox.all.toList())
+        assertEquals("You have 3 reminders: stretch, every 45 minutes; call mom, at 5:00 PM; an alarm tomorrow at 7:00 AM.",
+            Assistant.reply(Command.ListReminders, Lang.EN, f))
+        assertEquals("You have no reminders.", Assistant.reply(Command.ListReminders, Lang.EN, facts(now)))
+        assertEquals("Cancelled: stretch.", Assistant.reply(Command.CancelReminder("stretch"), Lang.EN, f))
+        assertEquals("I couldn't find a reminder about laundry.", Assistant.reply(Command.CancelReminder("laundry"), Lang.EN, f))
+        assertEquals("Alarm cancelled.", Assistant.reply(Command.CancelReminder("", alarm = true), Lang.EN, f))
+    }
+
+    @Test
+    fun quietForAWhile() {
+        val hour = 3_600_000L
+        assertEquals(Command.Quiet(true, forMs = hour), parse("be quiet for an hour"))
+        assertEquals(Command.Quiet(true, forMs = 30 * 60_000L), parse("quiet for 30 minutes"))
+        assertEquals(Command.Quiet(true, untilMorning = true), parse("be quiet until morning"))
+        assertEquals(Command.Quiet(true, untilMorning = true), parse("quiet tonight"))
+        assertEquals(Command.Quiet(true, forMs = hour), parse("एक घण्टा चुप"))
+        assertEquals("plain: until told", Command.Quiet(true), parse("be quiet"))
+
+        val now = thursday10am
+        assertEquals(now.plusHours(1), Assistant.quietUntil(now, Command.Quiet(true, forMs = hour)))
+        assertEquals(LocalDateTime.of(2026, 12, 4, 7, 0), Assistant.quietUntil(now, Command.Quiet(true, untilMorning = true)))
+        assertEquals("just past midnight: this morning", LocalDateTime.of(2026, 12, 3, 7, 0),
+            Assistant.quietUntil(LocalDateTime.of(2026, 12, 3, 1, 0), Command.Quiet(true, untilMorning = true)))
+        assertNull(Assistant.quietUntil(now, Command.Quiet(true)))
+        assertEquals("you can talk: now", now, Assistant.quietUntil(now, Command.Quiet(false)))
+
+        val f = facts(now)
+        assertEquals("Quiet for 1 hour.", Assistant.reply(Command.Quiet(true, forMs = hour), Lang.EN, f))
+        assertEquals("Quiet until 7:00 AM.", Assistant.reply(Command.Quiet(true, untilMorning = true), Lang.EN, f))
+        assertEquals("Quiet mode.", Assistant.reply(Command.Quiet(true), Lang.EN, f))
+    }
+
+    @Test
+    fun suggestsTheNearestThingItKnows() {
+        val en = Assistant.suggestions(Lang.EN)
+        assertEquals("flip a coin", Assistant.nearest("flip a coyne", en))
+        assertEquals("what's the weather", Assistant.nearest("what's the whether like", en))
+        assertEquals("go to sleep", Assistant.nearest("go to slip", en))
+        // Nothing close: no guess.
+        assertNull(Assistant.nearest("my coffee is cold", en))
+        assertNull(Assistant.nearest("pass me the remote", en))
+        assertNull(Assistant.nearest("", en))
+        assertEquals("सिक्का उफार", Assistant.nearest("सिक्का उफारी", Assistant.suggestions(Lang.NE)))
+    }
+
+    @Test
+    fun everySuggestionIsUnderstood() {
+        for (lang in Lang.entries) for (s in Assistant.suggestions(lang)) assertNotEquals(s, Command.Unknown, parse(s))
+    }
+
+    @Test
+    fun saysWhatItHeard() {
+        assertEquals("I heard \"flip a coyne\". Did you mean \"flip a coin\"?", Assistant.didntCatch("flip a coyne", "flip a coin", Lang.EN))
+        assertEquals("I heard \"blah\", but I don't know that one. Say help for ideas.", Assistant.didntCatch("blah", null, Lang.EN))
+        assertTrue(Assistant.didntCatch("x".repeat(500), null, Lang.EN).length < 140)
+    }
+
+    @Test
+    fun helpIsShort() {
+        val f = facts(thursday10am)
+        for (lang in Lang.entries) assertTrue(Assistant.reply(Command.Help, lang, f).split(' ').size <= 35)
+    }
+
+    @Test
+    fun gesturesAreAskedFor() {
+        assertEquals(Command.Gestures, parse("gestures"))
+        assertEquals(Command.Gestures, parse("help with gestures"))
+        assertEquals(Command.Gestures, parse("how do I touch you"))
+        assertEquals(Command.Gestures, parse("इशारा"))
+        assertEquals(Command.Help, parse("help"))
+        val f = facts(thursday10am)
+        assertTrue(Assistant.reply(Command.Help, Lang.EN, f).contains("Say gestures"))
+        for (word in listOf("Tap", "Hold", "Swipe", "Rub")) assertTrue(word, Assistant.reply(Command.Gestures, Lang.EN, f).contains(word))
+    }
+
+    @Test
+    fun answersToPookie() {
+        assertEquals("hi", Assistant.unnamed("hi pookiee"))
+        assertEquals("when is barcelona next match", Assistant.unnamed("when is barcelona next match pookie"))
+        assertEquals("what time is it?", Assistant.unnamed("Pookie, what time is it?"))
+        assertEquals("hello", Assistant.unnamed("Pookie"))
+        assertEquals("hello", Assistant.unnamed("pooky!"))
+        assertEquals("when is the match?", Assistant.unnamed("when is the match, Pookie?"))
+        assertEquals("नमस्ते", Assistant.unnamed("पुकी"))
+        assertEquals("कति बज्यो", Assistant.unnamed("पुकी कति बज्यो"))
+        // Not a word that only starts like it, and not a different word.
+        assertEquals("call the bookie", Assistant.unnamed("call the bookie"))
+        assertEquals("pookies are cute", Assistant.unnamed("pookies are cute"))
+
+        assertEquals(Command.Greet(Greeting.HELLO), parse(Assistant.unnamed("hi pookiee")))
+        assertEquals(Command.Unknown, parse(Assistant.unnamed("when is barcelona next match pookie")))
+        assertEquals("", Assistant.wake("hey pookie"))
+        assertEquals("what time is it", Assistant.wake("hey pookie what time is it"))
+        assertEquals("I'm Pookie, your desk buddy.", Assistant.reply(Command.Greet(Greeting.NAME), Lang.EN, facts(thursday10am)))
+    }
 }

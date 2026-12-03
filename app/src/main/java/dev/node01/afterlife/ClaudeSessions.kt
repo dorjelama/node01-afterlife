@@ -4,9 +4,10 @@ package dev.node01.afterlife
  * What every Claude Code session on the PC is doing, rebuilt from the events
  * its hooks POST to NODE. Main thread only.
  *
- * Only four fields of a hook event are ever looked at -- the event name, the
- * session id, the working folder and the notification type. Prompts and tool
- * data never reach this class.
+ * Only four fields of a hook event are looked at here -- the event name, the
+ * session id, the working folder and the notification type. Prompts never
+ * reach NODE; of tool data, only what a permission request asks for is read,
+ * by [Approval], to be said aloud.
  *
  * Hooks are best-effort: an event can be lost, and a killed terminal sends no
  * SessionEnd. So every state expires rather than being claimed forever.
@@ -112,8 +113,8 @@ class ClaudeSessions {
     private fun expired(s: Session, nowMs: Long): Boolean = when (s.state) {
         // No event for this long: the session was closed or the PC slept.
         State.WORKING -> nowMs - s.changedMs > WORKING_EXPIRY_MS
-        // Seen, and the caption has had its moment.
-        State.DONE -> s.seenMs?.let { nowMs - it > DONE_LINGER_MS } ?: (nowMs - s.changedMs > STALE_MS)
+        // Its moment, seen or not: in a dark room the camera never sees you.
+        State.DONE -> nowMs - s.changedMs > DONE_SHOW_MS
         State.NEEDS_YOU -> nowMs - s.changedMs > STALE_MS
     }
 
@@ -132,8 +133,12 @@ class ClaudeSessions {
         /** On a failure: "true" when you stopped the tool yourself, which is no failure at all. */
         const val IS_INTERRUPT = "is_interrupt"
 
+        /** What a permission request is for, for [Approval]: the tool, and its input as JSON. */
+        const val TOOL_NAME = "tool_name"
+        const val TOOL_INPUT = "tool_input"
+
         /** The only fields NODE reads from a hook event. */
-        val FIELDS = setOf(EVENT, SESSION_ID, CWD, NOTIFICATION_TYPE, IS_INTERRUPT)
+        val FIELDS = setOf(EVENT, SESSION_ID, CWD, NOTIFICATION_TYPE, IS_INTERRUPT, TOOL_NAME, TOOL_INPUT)
 
         /** Notifications that mean Claude is blocked on you. */
         private val NEEDS_YOU_TYPES = setOf("permission_prompt", "elicitation_dialog", "agent_needs_input")
@@ -144,8 +149,8 @@ class ClaudeSessions {
         /** In view this long after a change, and it counts as seen. */
         const val LOOK_MS = 2_000L
 
-        /** How long "done" stays on screen after you have seen it. */
-        const val DONE_LINGER_MS = 10_000L
+        /** How long "done" stays on screen, from when Claude finished. */
+        const val DONE_SHOW_MS = 2 * 60_000L
 
         /** Nothing is claimed for longer than this, seen or not. */
         const val STALE_MS = 12 * 60 * 60_000L
